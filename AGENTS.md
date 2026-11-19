@@ -191,22 +191,39 @@ Developers must **reuse** these existing helpers rather than re-implementing mat
 
 #### `drivers/camera/base.py` & `webcam.py`
 - `class WebcamDriver(CameraDriver)`:
-  - `open() -> None`: Opens `/dev/video*` via `v4l2` backend, negotiates 1280x720 MJPG at 30 FPS, applies absolute lens focus (e.g. `focus=0`), and verifies readback.
-  - `get_frame() -> tuple[Optional[np.ndarray], None]`: Returns `(bgr_image, None)` (depth is explicitly `None`).
+  - `open() -> None`: Opens `/dev/video*` via `v4l2` backend, negotiates 1280x720 MJPG at 30 FPS, applies absolute lens focus (e.g. `focus=0`), and verifies hardware readback. Raises `CameraFrameError` if the camera rejects fixed focus or if readback diverges from the intrinsics file focus metadata.
+  - `get_frame() -> tuple[Optional[np.ndarray], None]`: Captures and immediately rectifies frames on-the-fly via `cv2.undistort(frame, K, D, None, K)`. Returns `(rectified_bgr_image, None)` (depth is explicitly `None`).
   - `K -> np.ndarray`: Returns $3 \times 3$ intrinsic matrix (loaded from calibrated `.npz` or generated).
-  - `D -> np.ndarray`: Returns $1 \times 5$ distortion coefficients.
+  - `D -> np.ndarray`: Returns $1 \times 5$ zero array. Because `get_frame()` pre-undistorts every frame, downstream vision routines receive rectified coordinates and must not double-undistort; raw lens distortion coefficients are safely preserved in `self._D`.
 
 ### 4.2 `calibration/` (Optical & Hand-Eye Calibration)
+
+#### Calibration Architecture & Fixed-Focus Invariant
+Optical calibration in this repository is strictly coupled with fixed-focus lens geometry:
+1. **Focal Length Invariant**: Autofocus must remain disabled (`autofocus: false`) and fixed lens focus (`focus: 0`) must be locked across all workflows. Altering focus dynamically shifts the optical center $(c_x, c_y)$ and focal lengths $(f_x, f_y)$, invalidating both intrinsic matrix $K$ and hand-eye matrix $T_{\text{cam}\to\text{gripper}}$.
+2. **On-the-Fly Image Rectification**: Pinhole ray-plane grasping math strictly assumes rectilinear geometry. Standard webcams introduce barrel distortion; `WebcamDriver` corrects this per-frame so YOLO detections and ArUco markers are measured in true rectilinear space.
 
 #### `calibration/hand_eye.py`
 - `class HandEyeCalibrator(mode=CalibMode.EYE_IN_HAND, method="TSAI")`:
   - `add_sample(T_gripper2base: np.ndarray, T_marker2cam: np.ndarray) -> None`: Stashes FK pose and detected ArUco pose.
   - `calibrate(min_samples=5) -> CalibResult`: Solves $T_{\text{cam}\to\text{gripper}}$ using `cv2.calibrateHandEye` such that $T_{\text{marker}\to\text{base}} = T_{\text{gripper}\to\text{base}} \cdot T_{\text{cam}\to\text{gripper}} \cdot T_{\text{marker}\to\text{cam}}$.
-  - `save(result, path) / load(path)`: Serializes/deserializes `.npz` calibration artifacts.
+  - `save(result, path) / load(path)`: Serializes/deserializes `.npz` calibration artifacts. Supported solvers: `TSAI`, `PARK`, `HORAUD`, `ANDREFF`, `DANIILIDIS`.
 
 #### `calibration/aruco_pose.py`
-- `class ArUcoDetector(marker_length_m, dict_id=0, target_marker_id=None)`:
-  - `detect(bgr, K, D) -> Optional[np.ndarray]`: Detects AprilTag / ArUco markers and returns $4 \times 4$ homogeneous matrix $T_{\text{marker}\to\text{cam}}$.
+- `class ArUcoDetector(marker_length_m=0.10, dict_id=20, target_marker_id=0)`:
+  - `detect(bgr, K, D) -> Optional[MarkerPose]`: Detects AprilTag / ArUco markers (default: AprilTag 36h11, ID 0, $100\,\text{mm}$ black square) via `cv2.solvePnP` (using `SOLVEPNP_IPPE_SQUARE`) and returns $4 \times 4$ homogeneous matrix $T_{\text{marker}\to\text{cam}}$.
+
+#### Calibration Executable Scripts & Workflows
+- **Camera Intrinsics (`scripts/calibrate_camera.py`)**:
+  - Captures 9x6 checkerboard ($23\,\text{mm}$ square size) at 1280x720 with subpixel refinement (`cv2.cornerSubPix`).
+  - Verifies fixed focus readback before capturing 15+ varied orientation samples.
+  - Outputs `config/calibration/webcam/intrinsics_Nov08_Focus_0.npz` storing `camera_matrix`, `distortion_coefficients`, `focus_absolute`, and image dimensions.
+- **Eye-in-Hand Collection (`scripts/collect_handeye_eih.py`)**:
+  - **Auto Mode** (`python scripts/collect_handeye_eih.py`): Arm autonomously steps through 50 preset Cartesian poses (`CALIB_POSES_XYZ`) spanning pitch, roll, and yaw sweeps, capturing valid ArUco samples when stationary.
+  - **Manual Mode** (`python scripts/collect_handeye_eih.py --manual`): Arm engages gravity compensation (compliant zero-torque), allowing operator hand-guiding to diverse viewpoints over the AprilTag. Locking the arm captures each sample.
+  - Saves solved transformation matrix to `config/calibration/webcam/hand_eye.npz` (or file designated in `calibration.hand_eye_file`).
+- **Calibration Verification (`scripts/verify_calibration.py`)**:
+  - Applies live undistortion to webcam feed and overlays a rectilinear calibration grid to visually verify straight lines across table edges and door frames.
 
 ### 4.3 `utils/` (Core Transformation & Perception Libraries)
 
@@ -412,7 +429,7 @@ The Web GUI adheres strictly to the **Apple macOS Human Interface Guidelines (HI
 
 - **The 4 Operational Tabs**:
   1. `Visual Grasping` (`#tab-station`): Live camera feed with numbered Falcon tube badges (sorted strictly left-to-right), custom sequential pick queue, hardware LED torque indicator, and motion control triggers.
-  2. `Waypoints Editor` (`#tab-waypoints`): Live interactive list of approach and retreat waypoints from `waypoints.yaml`, with forms to append Cartesian or Joint poses, reorder, or delete entries.
+  2. `Waypoints Editor` (`#tab-waypoints`): Interactive list of approach and retreat waypoints from `waypoints.yaml`. Supports HTML5 drag-and-drop reordering with visual grip handles (`:::`), click-to-enlarge inline Quick Modify cards, and real-time auto-saving to disk.
   3. `Robot & Camera Config` (`#tab-config`): Live editor for camera parameters, optical intrinsics, grasp plane offsets, ready pose, and gripper stroke. Automatically synchronizes changes to `default.yaml` on disk.
   4. `Teach & Record` (`#tab-teach`): Compliant zero-torque gravity compensation mode with live 6-axis FK HUD, slide mode selector (`XYZ RPY` vs `Joint Angles`), snapshot staging board, and 1-click export to approach, retreat, or ready pose.
 
@@ -464,12 +481,12 @@ Triggered by the `[ ? Guide ]` button in the header bar.
 ## 8. Testing, Verification & CLI Reference
 
 ### 8.1 Automated Test Suite Execution
-The repository includes a complete unittest suite (`64 tests`) covering camera focus, serial connection probing, ACK retries, 2D ray-plane geometry, and Web GUI APIs.
+The repository includes a complete unittest suite (`77 tests`) covering camera focus, serial connection probing, ACK retries, 2D ray-plane geometry, and Web GUI APIs.
 
 To execute tests cleanly, always set `PYTHONPATH` to prioritize `./scripts` and the internal SDK:
 
 ```bash
-# Run the entire test suite (all 64 tests)
+# Run the entire test suite (all 77 tests)
 PYTHONPATH="sdk/reBotArm_control_py:." python3 -m unittest discover -s tests -v
 
 # Run only Web Grasp GUI unit tests (30 tests)

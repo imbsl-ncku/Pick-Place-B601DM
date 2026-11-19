@@ -588,6 +588,26 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertIn("wp-edit-close-btn", body)
         self.assertIn("Quick Modify", body)
 
+    def test_waypoints_drag_and_drop_reorder_elements(self) -> None:
+        """HTML includes drag-and-drop handles, drag event listeners, and reordering logic."""
+        res = self.fetch("/")
+        self.assertEqual(res.code, 200)
+        body = res.body.decode("utf-8")
+        self.assertIn("handleWpDragStart", body)
+        self.assertIn("handleWpDragOver", body)
+        self.assertIn("handleWpDragLeave", body)
+        self.assertIn("handleWpDrop", body)
+        self.assertIn("handleWpDragEnd", body)
+        self.assertIn("handleWpContainerDragOver", body)
+        self.assertIn("handleWpContainerDrop", body)
+        self.assertIn("moveWaypoint", body)
+        self.assertIn("wp-drag-handle", body)
+        self.assertIn("drag-over-top", body)
+        self.assertIn("drag-over-bottom", body)
+        self.assertIn("Hold and drag to reorder", body)
+        self.assertIn("Move Up", body)
+        self.assertIn("Move Down", body)
+
     def test_config_api_read_and_write(self) -> None:
         """GET and POST /api/config can read and save configuration parameters safely."""
         res_get = self.fetch("/api/config")

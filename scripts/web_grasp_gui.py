@@ -2742,7 +2742,7 @@ INDEX_HTML = """<!DOCTYPE html>
       margin-left: -24px;
       margin-top: -24px;
       border-radius: 50%;
-      border: 2px solid var(--primary);
+      border: 2px solid var(--primary)
       background: rgba(10, 132, 255, 0.25);
       box-shadow: 0 0 14px rgba(10, 132, 255, 0.6);
       pointer-events: none;
@@ -3007,11 +3007,59 @@ INDEX_HTML = """<!DOCTYPE html>
       border: 1px solid var(--card-border-subtle);
       transition: all 0.15s ease;
       cursor: pointer;
+      user-select: none;
     }
     .wp-item-row:hover:not(.wp-item-editing) {
       border-color: rgba(10, 132, 255, 0.35);
       background: #172238;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    }
+    .wp-drag-handle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 22px;
+      cursor: grab;
+      color: var(--text-muted);
+      font-family: monospace;
+      font-weight: 700;
+      font-size: 0.85rem;
+      letter-spacing: -2px;
+      opacity: 0.4;
+      transition: opacity 0.15s ease, color 0.15s ease;
+      margin-right: 4px;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .wp-drag-handle:hover {
+      opacity: 1;
+      color: #38bdf8;
+    }
+    .wp-item-row:hover .wp-drag-handle {
+      opacity: 0.85;
+    }
+    .wp-drag-handle:active {
+      cursor: grabbing;
+    }
+    .wp-item-row.dragging {
+      opacity: 0.35;
+      background: rgba(10, 132, 255, 0.08) !important;
+      border: 1px dashed rgba(10, 132, 255, 0.7) !important;
+      transform: scale(0.99);
+      cursor: grabbing !important;
+    }
+    .wp-item-row.drag-over-top {
+      border-top: 2px solid #0a84ff !important;
+      box-shadow: 0 -4px 10px rgba(10, 132, 255, 0.35);
+    }
+    .wp-item-row.drag-over-bottom {
+      border-bottom: 2px solid #0a84ff !important;
+      box-shadow: 0 4px 10px rgba(10, 132, 255, 0.35);
+    }
+    .wps-table-container.container-drag-over {
+      border-color: rgba(10, 132, 255, 0.5);
+      background: rgba(10, 132, 255, 0.03);
     }
     .wp-item-editing {
       flex-direction: column;
@@ -3773,7 +3821,10 @@ INDEX_HTML = """<!DOCTYPE html>
               <span id="approach-count" style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums;">0 waypoints</span>
             </div>
             
-            <div id="approach-wps-list" class="wps-table-container"></div>
+            <div id="approach-wps-list" class="wps-table-container"
+                 ondragover="handleWpContainerDragOver(event, 'approach')"
+                 ondragleave="handleWpContainerDragLeave(event, 'approach')"
+                 ondrop="handleWpContainerDrop(event, 'approach')"></div>
 
             <!-- Form to add an Approach Waypoint -->
             <div class="wp-form-box">
@@ -3850,7 +3901,10 @@ INDEX_HTML = """<!DOCTYPE html>
               <span id="retreat-count" style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums;">2 waypoints</span>
             </div>
 
-            <div id="retreat-wps-list" class="wps-table-container"></div>
+            <div id="retreat-wps-list" class="wps-table-container"
+                 ondragover="handleWpContainerDragOver(event, 'retreat')"
+                 ondragleave="handleWpContainerDragLeave(event, 'retreat')"
+                 ondrop="handleWpContainerDrop(event, 'retreat')"></div>
 
             <!-- Form to add a Retreat Waypoint -->
             <div class="wp-form-box">
@@ -4381,7 +4435,7 @@ INDEX_HTML = """<!DOCTYPE html>
         {
           target: '#retreat-wps-list',
           title: 'Retreat Waypoints',
-          desc: 'Via-points executed after grasping to safely clear the rack before homing.'
+          desc: 'Via-points executed after grasping. Hold and drag to reorder execution sequence, or click to modify.'
         },
         {
           target: '#app-mode',
@@ -5236,7 +5290,7 @@ INDEX_HTML = """<!DOCTYPE html>
     }
 
     function openEditWaypoint(type, idx, evt) {
-      if (evt && evt.target && evt.target.closest('.queue-item-remove')) return;
+      if (evt && evt.target && (evt.target.closest('.queue-item-remove') || evt.target.closest('.wp-drag-handle'))) return;
       editingWaypoint = { type: type, index: idx };
       renderWaypointsList('approach', currentApproachWps);
       renderWaypointsList('retreat', currentRetreatWps);
@@ -5321,6 +5375,150 @@ INDEX_HTML = """<!DOCTYPE html>
       showToast(`Waypoint #${idx + 1} (${type}) updated and saved!`);
     }
 
+    let draggedWp = null;
+
+    function handleWpDragStart(event, type, idx) {
+      if (editingWaypoint || (event.target && event.target.closest('.queue-item-remove'))) {
+        event.preventDefault();
+        return;
+      }
+      draggedWp = { type: type, index: idx };
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', JSON.stringify({ type, index: idx }));
+      const target = event.currentTarget;
+      setTimeout(() => {
+        if (target) target.classList.add('dragging');
+      }, 0);
+    }
+
+    function handleWpDragOver(event, type, idx) {
+      if (!draggedWp || draggedWp.type !== type) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = 'move';
+
+      const target = event.currentTarget;
+      const rect = target.getBoundingClientRect();
+      const midY = rect.top + rect.height / 2;
+      if (event.clientY < midY) {
+        target.classList.add('drag-over-top');
+        target.classList.remove('drag-over-bottom');
+      } else {
+        target.classList.add('drag-over-bottom');
+        target.classList.remove('drag-over-top');
+      }
+    }
+
+    function handleWpDragLeave(event) {
+      const target = event.currentTarget;
+      target.classList.remove('drag-over-top', 'drag-over-bottom');
+    }
+
+    async function handleWpDrop(event, type, targetIdx) {
+      event.preventDefault();
+      event.stopPropagation();
+      const target = event.currentTarget;
+      const isAfter = target.classList.contains('drag-over-bottom');
+      target.classList.remove('drag-over-top', 'drag-over-bottom', 'dragging');
+
+      if (!draggedWp || draggedWp.type !== type) {
+        draggedWp = null;
+        return;
+      }
+
+      const fromIdx = draggedWp.index;
+      draggedWp = null;
+
+      let toIdx = targetIdx;
+      if (targetIdx > fromIdx) {
+        toIdx = isAfter ? targetIdx : targetIdx - 1;
+      } else if (targetIdx < fromIdx) {
+        toIdx = isAfter ? targetIdx + 1 : targetIdx;
+      }
+
+      const wps = type === 'approach' ? currentApproachWps : currentRetreatWps;
+      toIdx = Math.max(0, Math.min(wps.length - 1, toIdx));
+
+      if (fromIdx === toIdx) {
+        renderWaypointsList(type, wps);
+        return;
+      }
+
+      const [movedItem] = wps.splice(fromIdx, 1);
+      wps.splice(toIdx, 0, movedItem);
+
+      if (editingWaypoint && editingWaypoint.type === type) {
+        editingWaypoint = null;
+      }
+
+      await syncWaypoints(true);
+      showToast(`${type === 'approach' ? 'Approach' : 'Retreat'} WP #${fromIdx + 1} moved to #${toIdx + 1} and saved!`);
+    }
+
+    function handleWpContainerDragOver(event, type) {
+      if (!draggedWp || draggedWp.type !== type) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      const container = document.getElementById(type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list');
+      if (container) container.classList.add('container-drag-over');
+    }
+
+    function handleWpContainerDragLeave(event, type) {
+      const container = document.getElementById(type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list');
+      if (container && (!event.relatedTarget || !container.contains(event.relatedTarget))) {
+        container.classList.remove('container-drag-over');
+      }
+    }
+
+    async function handleWpContainerDrop(event, type) {
+      const container = document.getElementById(type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list');
+      if (container) container.classList.remove('container-drag-over');
+      if (!draggedWp || draggedWp.type !== type) return;
+
+      if (event.target.closest('.wp-item-row')) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      const fromIdx = draggedWp.index;
+      draggedWp = null;
+
+      const wps = type === 'approach' ? currentApproachWps : currentRetreatWps;
+      if (fromIdx === wps.length - 1) return;
+
+      const [movedItem] = wps.splice(fromIdx, 1);
+      wps.push(movedItem);
+      if (editingWaypoint && editingWaypoint.type === type) {
+        editingWaypoint = null;
+      }
+
+      await syncWaypoints(true);
+      showToast(`${type === 'approach' ? 'Approach' : 'Retreat'} WP #${fromIdx + 1} moved to end (#${wps.length}) and saved!`);
+    }
+
+    function handleWpDragEnd(event) {
+      draggedWp = null;
+      document.querySelectorAll('.wp-item-row').forEach(el => {
+        el.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
+      });
+      document.querySelectorAll('.wps-table-container').forEach(el => {
+        el.classList.remove('container-drag-over');
+      });
+    }
+
+    async function moveWaypoint(type, idx, delta, evt) {
+      if (evt) evt.stopPropagation();
+      const wps = type === 'approach' ? currentApproachWps : currentRetreatWps;
+      const newIdx = idx + delta;
+      if (newIdx < 0 || newIdx >= wps.length) return;
+      const [item] = wps.splice(idx, 1);
+      wps.splice(newIdx, 0, item);
+      if (editingWaypoint && editingWaypoint.type === type && editingWaypoint.index === idx) {
+        editingWaypoint.index = newIdx;
+      }
+      await syncWaypoints(true);
+      showToast(`${type === 'approach' ? 'Approach' : 'Retreat'} WP #${idx + 1} moved to #${newIdx + 1} and saved!`);
+    }
+
     function renderWaypointsList(type, wps) {
       const containerId = type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list';
       const countId = type === 'approach' ? 'approach-count' : 'retreat-count';
@@ -5362,10 +5560,23 @@ INDEX_HTML = """<!DOCTYPE html>
 
         if (!isEditing) {
           return `
-            <div class="wp-item-row" onclick="openEditWaypoint('${type}', ${idx}, event)" title="Click to enlarge and modify waypoint #${idx + 1}">
-              <div class="wp-item-desc">
-                <div><strong>#${idx + 1}</strong> ${modeBadge} <span style="font-family:monospace; color:${isJoint ? '#22d3ee' : '#38bdf8'};">${posText}</span></div>
-                <div style="font-size:0.75rem; color:var(--text-muted);">${rpyText} | ${durText}${gripText}${pauseText}</div>
+            <div class="wp-item-row"
+                 draggable="true"
+                 data-type="${type}"
+                 data-index="${idx}"
+                 ondragstart="handleWpDragStart(event, '${type}', ${idx})"
+                 ondragover="handleWpDragOver(event, '${type}', ${idx})"
+                 ondragleave="handleWpDragLeave(event)"
+                 ondrop="handleWpDrop(event, '${type}', ${idx})"
+                 ondragend="handleWpDragEnd(event)"
+                 onclick="openEditWaypoint('${type}', ${idx}, event)"
+                 title="Hold and drag to reorder | Click to quick modify waypoint #${idx + 1}">
+              <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
+                <span class="wp-drag-handle" title="Hold and drag up/down to reorder" onclick="event.stopPropagation()">:::</span>
+                <div class="wp-item-desc" style="flex:1; min-width:0;">
+                  <div><strong>#${idx + 1}</strong> ${modeBadge} <span style="font-family:monospace; color:${isJoint ? '#22d3ee' : '#38bdf8'};">${posText}</span></div>
+                  <div style="font-size:0.75rem; color:var(--text-muted);">${rpyText} | ${durText}${gripText}${pauseText}</div>
+                </div>
               </div>
               <button class="queue-item-remove" onclick="removeWaypoint('${type}', ${idx}, event)" title="Remove waypoint">X</button>
             </div>
@@ -5452,7 +5663,11 @@ INDEX_HTML = """<!DOCTYPE html>
             ${motionGridHtml}
 
             <div style="display:flex; justify-content:space-between; align-items:center; width:100%; padding-top:8px; border-top:1px solid rgba(255,255,255,0.06); margin-top:2px;">
-              <button class="wp-edit-btn-danger" onclick="removeWaypoint('${type}', ${idx}, event)">Delete Waypoint</button>
+              <div style="display:flex; gap:6px;">
+                <button type="button" class="wp-edit-btn-danger" onclick="removeWaypoint('${type}', ${idx}, event)">Delete Waypoint</button>
+                <button type="button" class="btn-sm" style="background:var(--card-bg-elevated); color:var(--text-muted); border:1px solid var(--card-border);" onclick="moveWaypoint('${type}', ${idx}, -1, event)" ${idx === 0 ? 'disabled style="opacity:0.35;cursor:not-allowed;"' : ''} title="Move up in execution order">Move Up</button>
+                <button type="button" class="btn-sm" style="background:var(--card-bg-elevated); color:var(--text-muted); border:1px solid var(--card-border);" onclick="moveWaypoint('${type}', ${idx}, 1, event)" ${idx === wps.length - 1 ? 'disabled style="opacity:0.35;cursor:not-allowed;"' : ''} title="Move down in execution order">Move Down</button>
+              </div>
               <div style="display:flex; gap:8px;">
                 <button class="btn-sm" style="background:var(--card-bg-elevated); color:var(--text-muted); border:1px solid var(--card-border);" onclick="closeEditWaypoint(event, false)">Cancel</button>
                 <button class="btn-sm" style="background:var(--primary); color:#ffffff; border:1px solid rgba(255,255,255,0.2); font-weight:600;" onclick="saveEditWaypoint('${type}', ${idx}, event)">Save Changes</button>
