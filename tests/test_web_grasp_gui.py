@@ -8,6 +8,7 @@ import copy
 import json
 import logging
 import os
+import re
 import threading
 import time
 import unittest
@@ -1182,6 +1183,239 @@ class TestTeachModeEdgeCases(tornado.testing.AsyncHTTPTestCase):
         self.robot_worker.abort_event.set()
         with self.assertRaises(ExecutionAborted):
             self.robot_worker._safe_home_teach(mock_gc, mock_robot)
+
+
+class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
+    def get_app(self) -> tornado.web.Application:
+        self.cfg_path = PROJECT_ROOT / "config" / "default.yaml"
+        self.state = SystemState(self.cfg_path, dry_run=True)
+        self.state.robot_enabled = True
+        self.robot_worker = RobotWorker(self.state)
+        return make_app(self.state, self.robot_worker)
+
+    def test_calib_overlay_api(self) -> None:
+        """Querying and toggling video feed overlay between tabs."""
+        res = self.fetch("/api/calib/overlay")
+        self.assertEqual(res.code, 200)
+        data = json.loads(res.body.decode("utf-8"))
+        self.assertEqual(data.get("overlay_mode"), "station")
+
+        # Switch to camera calib
+        res = self.fetch("/api/calib/overlay", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"tab": "camera-calib"}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(self.state.active_overlay_mode, "camera_calib")
+
+        # Switch to hand-eye calib
+        res = self.fetch("/api/calib/overlay", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"tab": "handeye-calib"}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(self.state.active_overlay_mode, "hand_eye_calib")
+
+        # Switch back to station
+        res = self.fetch("/api/calib/overlay", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"tab": "station"}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(self.state.active_overlay_mode, "station")
+
+    def test_camera_calib_api_lifecycle(self) -> None:
+        """Full lifecycle of camera intrinsics calibration: capture, delete, calculate, save, apply, clear."""
+        # Initial status
+        res = self.fetch("/api/calib/camera")
+        self.assertEqual(res.code, 200)
+        data = json.loads(res.body.decode("utf-8"))
+        self.assertEqual(data["num_samples"], 0)
+        self.assertFalse(data["calculated"])
+
+        # Capture 3 samples (dry-run generates synthetic corners)
+        for i in range(3):
+            res = self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "capture"}))
+            self.assertEqual(res.code, 200)
+            cdata = json.loads(res.body.decode("utf-8"))
+            self.assertTrue(cdata["success"])
+            self.assertEqual(cdata["count"], i + 1)
+
+        self.assertEqual(len(self.state.camera_calib_samples), 3)
+
+        # Delete sample at index 0
+        res = self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "delete_sample", "index": 0}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(len(self.state.camera_calib_samples), 2)
+
+        # Capture another sample so we have >= 3 for calibration
+        res = self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "capture"}))
+        self.assertEqual(res.code, 200)
+
+        # Calculate intrinsics
+        res = self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "calculate"}))
+        self.assertEqual(res.code, 200)
+        calc_data = json.loads(res.body.decode("utf-8"))
+        self.assertTrue(calc_data["success"])
+        self.assertIn("rms", calc_data)
+        self.assertIn("K", calc_data)
+        self.assertIn("D", calc_data)
+
+        # Save to .npz
+        test_filename = "test_intrinsics_calib.npz"
+        res = self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "save", "filename": test_filename}))
+        self.assertEqual(res.code, 200)
+        saved_data = json.loads(res.body.decode("utf-8"))
+        self.assertTrue(saved_data["success"])
+        saved_file = Path(saved_data["path"])
+        self.assertTrue(saved_file.exists())
+        saved_file.unlink(missing_ok=True)  # Clean up
+
+        # Apply to configuration
+        res = self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "apply", "filename": test_filename}))
+        self.assertEqual(res.code, 200)
+        self.assertIn("test_intrinsics_calib.npz", self.state.cfg["camera"]["intrinsics_file"])
+
+        # Clear samples
+        res = self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "clear"}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(len(self.state.camera_calib_samples), 0)
+        self.assertIsNone(self.state.camera_calib_K)
+
+        # Revert config to original
+        self.fetch("/api/calib/camera", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "apply", "filename": "intrinsics_Nov08_Focus_0.npz"}))
+
+    def test_handeye_calib_api_lifecycle(self) -> None:
+        """Full lifecycle of hand-eye calibration: set_mode, manual capture, calculate, save, apply, clear."""
+        # Initial status
+        res = self.fetch("/api/calib/handeye")
+        self.assertEqual(res.code, 200)
+        data = json.loads(res.body.decode("utf-8"))
+        self.assertEqual(data["mode"], "auto")
+        self.assertEqual(data["num_samples"], 0)
+
+        # Switch mode to manual
+        res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "set_mode", "mode": "manual"}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(self.state.handeye_calib_mode, "manual")
+
+        # Capture 3 manual samples (dry-run generates synthetic marker and arm poses)
+        for i in range(3):
+            # Give slightly varied TCP and marker poses
+            self.state.handeye_current_marker_pose = np.eye(4, dtype=np.float64)
+            self.state.handeye_current_marker_pose[:3, 3] = [0.01 * i, 0.02 * i, 0.40 + 0.05 * i]
+            res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "capture_manual_sample"}))
+            self.assertEqual(res.code, 200)
+            cdata = json.loads(res.body.decode("utf-8"))
+            self.assertTrue(cdata["success"])
+            self.assertEqual(cdata["count"], i + 1)
+
+        self.assertEqual(len(self.state.handeye_samples), 3)
+
+        # Delete sample at index 0
+        res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "delete_sample", "index": 0}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(len(self.state.handeye_samples), 2)
+
+        # Capture another sample so we have >= 3 for calibration
+        self.state.handeye_current_marker_pose = np.eye(4, dtype=np.float64)
+        self.state.handeye_current_marker_pose[:3, 3] = [0.05, -0.02, 0.50]
+        res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "capture_manual_sample"}))
+        self.assertEqual(res.code, 200)
+
+        # Calculate hand-eye matrix
+        res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "calculate", "method": "TSAI"}))
+        self.assertEqual(res.code, 200)
+        calc_data = json.loads(res.body.decode("utf-8"))
+        self.assertTrue(calc_data["success"])
+        self.assertIn("T", calc_data)
+        self.assertIn("translation", calc_data)
+        self.assertIn("rpy_deg", calc_data)
+        self.assertEqual(calc_data["method"], "TSAI")
+
+        # Save to .npz
+        test_filename = "test_hand_eye_calib.npz"
+        res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "save", "filename": test_filename}))
+        self.assertEqual(res.code, 200)
+        saved_data = json.loads(res.body.decode("utf-8"))
+        self.assertTrue(saved_data["success"])
+        saved_file = Path(saved_data["path"])
+        self.assertTrue(saved_file.exists())
+        saved_file.unlink(missing_ok=True)  # Clean up
+
+        # Apply to configuration
+        res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "apply", "filename": test_filename}))
+        self.assertEqual(res.code, 200)
+        self.assertIn("test_hand_eye_calib.npz", self.state.cfg["calibration"]["hand_eye_file"])
+
+        # Clear samples
+        res = self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "clear"}))
+        self.assertEqual(res.code, 200)
+        self.assertEqual(len(self.state.handeye_samples), 0)
+        self.assertIsNone(self.state.handeye_calculated_T)
+
+        # Revert config to original
+        self.fetch("/api/calib/handeye", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "apply", "filename": "hand_eye_test_manually_focus0_nov08.npz"}))
+
+    def test_calibration_html_tabs_elements(self) -> None:
+        """Verify UI elements for both calibration tabs exist in INDEX_HTML."""
+        res = self.fetch("/")
+        self.assertEqual(res.code, 200)
+        body = res.body.decode("utf-8")
+
+        # Nav Tab buttons
+        self.assertIn("Camera Calibration", body)
+        self.assertIn("Hand-Eye Calibration", body)
+
+        # Camera Calib Tab elements
+        self.assertIn('id="tab-camera-calib"', body)
+        self.assertIn('id="cam-calib-stream-card"', body)
+        self.assertIn('id="cam-calib-corners-badge"', body)
+        self.assertIn('id="btn-cam-calib-capture"', body)
+        self.assertIn('id="cam-calib-samples-container"', body)
+        self.assertIn('id="btn-cam-calib-calculate"', body)
+        self.assertIn('id="cam-calib-results-panel"', body)
+        self.assertIn('id="cam-calib-k-matrix"', body)
+        self.assertIn("captureCameraSample", body)
+        self.assertIn("calculateCameraIntrinsics", body)
+        self.assertIn("saveCameraCalibToDisk", body)
+        self.assertIn("applyCameraCalibToActive", body)
+
+        # Hand-Eye Calib Tab elements
+        self.assertIn('id="tab-handeye-calib"', body)
+        self.assertIn('id="handeye-mode-selector"', body)
+        self.assertIn('id="btn-handeye-mode-auto"', body)
+        self.assertIn('id="btn-handeye-mode-manual"', body)
+        self.assertIn('id="handeye-marker-badge"', body)
+        self.assertIn('id="handeye-samples-count-badge"', body)
+        self.assertIn('id="handeye-stream-card"', body)
+        self.assertIn('id="handeye-panel-auto"', body)
+        self.assertIn('id="btn-handeye-auto-start"', body)
+        self.assertIn('id="handeye-panel-manual"', body)
+        self.assertIn('id="btn-handeye-manual-toggle"', body)
+        self.assertIn('id="btn-handeye-manual-capture"', body)
+        self.assertIn('id="handeye-solver-method"', body)
+        self.assertIn('id="btn-handeye-calculate"', body)
+        self.assertIn('id="handeye-results-panel"', body)
+        self.assertIn('id="handeye-t-matrix"', body)
+        self.assertIn("startHandEyeAuto", body)
+        self.assertIn("toggleHandEyeAutoPause", body)
+        self.assertIn("stopHandEyeAuto", body)
+        self.assertIn("calculateHandEyeTransformation", body)
+        self.assertIn("saveHandEyeToDisk", body)
+        self.assertIn("applyHandEyeToActive", body)
+
+    def test_index_html_javascript_syntax_validity(self) -> None:
+        """Verify embedded JavaScript in INDEX_HTML is valid without syntax errors."""
+        res = self.fetch("/")
+        self.assertEqual(res.code, 200)
+        body = res.body.decode("utf-8")
+        scripts = re.findall(r"<script>(.*?)</script>", body, re.DOTALL)
+        self.assertGreaterEqual(len(scripts), 1)
+        js_code = scripts[0]
+        import shutil
+        import subprocess
+        import tempfile
+        if shutil.which("node"):
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(js_code)
+                tf_path = tf.name
+            try:
+                proc = subprocess.run(["node", "-c", tf_path], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"JavaScript syntax error in INDEX_HTML: {proc.stderr}")
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

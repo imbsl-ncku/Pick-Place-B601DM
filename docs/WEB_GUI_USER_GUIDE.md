@@ -86,7 +86,7 @@ Look at the top header bar and the action control panel to quickly check verifie
 
 ## 5. Navigation Tabs Overview
 
-The dashboard has 4 tabs at the top:
+The dashboard has 6 dedicated tabs at the top:
 
 1. **Visual Grasping**:
    - The primary workstation screen.
@@ -94,16 +94,23 @@ The dashboard has 4 tabs at the top:
 2. **Waypoints Editor**:
    - Allows viewing and editing robot via-points before grasping (**Approach**) and after grasping (**Retreat**).
    - Any changes are **automatically saved** to `config/waypoints.yaml` on disk.
-   - By default, it uses the proven safe retreat path: lift +10cm vertically, then tilt-away pose.
-3. **Robot & Camera Config**:
+   - Supports drag-and-drop reordering, interactive waypoint value editing, and real-time validation.
+3. **Teach & Record**:
+   - Manual teach mode with Pinocchio gravity compensation (\(\tau_g = g(q)\)) and real-time reverse kinematics.
+   - Allows an operator to guide the arm by hand and capture waypoints in Cartesian (`XYZ RPY`) or Joint Angle (`J1-J6`) formats.
+4. **Camera Calibration**:
+   - Direct integration of camera intrinsics solver using a 6x9 checkerboard target.
+   - Real-time subpixel corner detection grid overlay, sample collector with SPACE shortcut, and one-click solver for \(K\), \(D\), and RMS reprojection error.
+   - Dedicated two-step artifact persistence: save to `.npz` and hot-apply to active runtime without server restarts.
+5. **Hand-Eye Calibration**:
+   - Eye-in-hand extrinsics solver with two operational modes:
+     - **Automated Preset Sweep (50 Poses)**: Arm automatically steps through 50 preset Cartesian poses covering pitch/roll/yaw sweeps while observing an AprilTag 36h11 target.
+     - **Manual Hand-Guiding**: Uses compliant zero-torque gravity compensation so operators can guide the arm to custom viewpoints.
+   - Solves transformation matrix \(T_{\text{cam}\to\text{gripper}}\) using standard algorithms (TSAI, PARK, HORAUD, ANDREFF, DANIILIDIS) with instant hot-reload into the perception pipeline.
+6. **Robot & Camera Config**:
    - Configure camera focus, table height, pre-grasp clearances, **grasp Z offset/depth** (e.g. `-0.020m` to plunge deeper onto the tube body without shifting horizontal X/Y), ready pose coordinates, and **gripper width parameters** (Ready Open Width `0.055m`, Fixed Close Width `0.030m`, and Close Offset Margin `0.010m`).
    - Includes an instant **"Test Gripper Width Now"** tool to verify jaw motion on hardware.
    - Saves directly to `config/default.yaml` and synchronizes automatically on disk.
-4. **Teach & Record**:
-   - Manual teach mode with Pinocchio gravity compensation (\(\tau_g = g(q)\)) and real-time reverse kinematics.
-   - Allows an operator to guide the arm by hand and capture waypoints in Cartesian (`XYZ RPY`) or Joint Angle (`J1-J6`) formats.
-5. **User Guide**:
-   - An on-screen version of this guide accessible at any time with one click!
 
 ---
 
@@ -163,7 +170,57 @@ The Teach tab is organized into two adjacent boards:
 
 ---
 
-## 7. 🚨 Troubleshooting & Safety FAQ
+## 7. 🎯 Camera & Hand-Eye Calibration
+
+Optical accuracy in 2D ray-plane grasping relies directly on precise camera intrinsics and eye-in-hand kinematics. The GUI provides dedicated tabs for calibrating both without needing CLI commands.
+
+### 7.1 Camera Calibration (Intrinsics)
+Located on the **Camera Calibration** tab:
+1. **Target Specification**: Uses a standard 9x6 checkerboard pattern (inner corners: `rows=6`, `cols=9`, square size: `0.023m` / 23mm).
+2. **Fixed Focus Invariant**: Ensure fixed focus `focus: 0` and `autofocus: false` are active. Never adjust physical lens focus after calibrating.
+3. **Capture Samples**:
+   - Hold the checkerboard in the camera view until the status badge turns green (`CORNERS DETECTED`).
+   - Press **SPACE** or click **"Capture Sample (SPACE)"**.
+   - Move and tilt the checkerboard across varied distances, angles, and edges of the frame to capture 15+ diverse samples.
+4. **Solve & Review**:
+   - Click **"Calculate Camera Intrinsics"**.
+   - Review the solved \(3 \times 3\) Camera Matrix \(K\), focal lengths (\(f_x, f_y\)), optical centers (\(c_x, c_y\)), distortion coefficients \(D\), and the RMS reprojection error badge (target: \(< 0.5\) px).
+5. **Two-Step Persistence**:
+   - Click **"Save to .npz"** to write the calibration artifact to `config/calibration/webcam/`.
+   - Click **"Apply to Active System"** to hot-update `config/default.yaml` and reload the active perception pipeline without server restarts.
+
+### 7.2 Hand-Eye Calibration (Extrinsics)
+Located on the **Hand-Eye Calibration** tab:
+Computes the rigid spatial transformation matrix \(T_{\text{cam}\to\text{gripper}}\) linking the camera optical center to the robotic end-effector tool frame using an AprilTag 36h11 target (ID 0, 100mm side length).
+
+The tab supports two operational collection modes:
+
+#### Mode A: Automated Preset Sweep (50 Poses)
+- Arm systematically traverses 50 preset Cartesian poses (`CALIB_POSES_XYZ`) spanning pitch, roll, and yaw sweeps.
+- **Interactive Step Controller**:
+  - Click **"Start Auto Sweep"** to begin motion.
+  - Click **"Pause"** / **"Resume"** at any time.
+  - Click **"Stop & Home"** to safely abort the sweep and return the arm home.
+  - The live progress bar displays `Pose X / 50` alongside the number of stationary ArUco samples recorded.
+
+#### Mode B: Manual Hand-Guiding (Gravity Comp)
+- Uses compliant zero-torque gravity compensation for operator hand-guiding:
+  1. Click **"Start Gravity Compensation"** to float the arm weightlessly.
+  2. Hand-guide the gripper to diverse viewpoints over the AprilTag target.
+  3. Press **SPACE** or click **"Capture Pose (SPACE)"** to capture synchronized pose pairs \((T_{\text{gripper}\to\text{base}}, T_{\text{marker}\to\text{cam}})\).
+  4. Collect 15+ diverse orientation samples.
+  5. Click **"Stop Gravity Compensation"** to smoothly safe-home the arm.
+
+#### Solving & Hot-Applying Hand-Eye:
+- Select the desired solver algorithm (default: `TSAI`; alternatives: `PARK`, `HORAUD`, `ANDREFF`, `DANIILIDIS`).
+- Click **"Calculate Hand-Eye Transformation"** to solve \(T_{\text{cam}\to\text{gripper}}\).
+- Review the \(4 \times 4\) SE(3) matrix, translation vector \((X, Y, Z)\), and Euler RPY angles.
+- Click **"Save to .npz"** to persist to disk.
+- Click **"Apply to Active System"** to update `default.yaml` and instantly hot-reload `state.T_hand_eye` in the live grasp planner.
+
+---
+
+## 8. 🚨 Troubleshooting & Safety FAQ
 
 ### Q: Why didn't the robot move when I started the server?
 **A:** This is an intentional safety feature! On startup, the system powers on holding torque so the arm does not sag, but it **never moves automatically**. You must click **"Ready Pose"** when you are ready.

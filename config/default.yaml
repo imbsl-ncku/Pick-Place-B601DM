@@ -1,6 +1,6 @@
 camera:
   type: webcam
-  id: 4
+  id: 7
   serial: null
   color_width: 1280
   color_height: 720

@@ -427,11 +427,13 @@ The Web GUI adheres strictly to the **Apple macOS Human Interface Guidelines (HI
   - Typography: Monospace tabular numerals (`font-variant-numeric: tabular-nums;`) for all live coordinate telemetry.
   - Glyph Constraint: **Zero non-ASCII emoji characters**; clean typographic labels only.
 
-- **The 4 Operational Tabs**:
+- **The 6 Operational Tabs**:
   1. `Visual Grasping` (`#tab-station`): Live camera feed with numbered Falcon tube badges (sorted strictly left-to-right), custom sequential pick queue, hardware LED torque indicator, and motion control triggers.
   2. `Waypoints Editor` (`#tab-waypoints`): Interactive list of approach and retreat waypoints from `waypoints.yaml`. Supports HTML5 drag-and-drop reordering with visual grip handles (`:::`), click-to-enlarge inline Quick Modify cards, and real-time auto-saving to disk.
-  3. `Robot & Camera Config` (`#tab-config`): Live editor for camera parameters, optical intrinsics, grasp plane offsets, ready pose, and gripper stroke. Automatically synchronizes changes to `default.yaml` on disk.
-  4. `Teach & Record` (`#tab-teach`): Compliant zero-torque gravity compensation mode with live 6-axis FK HUD, slide mode selector (`XYZ RPY` vs `Joint Angles`), snapshot staging board, and 1-click export to approach, retreat, or ready pose.
+  3. `Teach & Record` (`#tab-teach`): Compliant zero-torque gravity compensation mode with live 6-axis FK HUD, slide mode selector (`XYZ RPY` vs `Joint Angles`), snapshot staging board, and 1-click export to approach, retreat, or ready pose.
+  4. `Camera Calibration` (`#tab-camera-calib`): Live checkerboard detection feed (6x9 inner corners) with subpixel refinement, SPACE sample capture, OpenCV intrinsics solver ($K, D$, RMS), and two-step save/apply to `config/default.yaml`.
+  5. `Hand-Eye Calibration` (`#tab-handeye-calib`): Eye-in-hand calibration solver supporting Automated Preset Sweep (50-pose Cartesian trajectory with interactive pause/resume step controller) and Manual Hand-Guiding (gravity compensation). Solves $T_{\text{cam}\to\text{gripper}}$ (TSAI, PARK, HORAUD, etc.) and hot-reloads live runtime.
+  6. `Robot & Camera Config` (`#tab-config`): Live editor for camera parameters, optical intrinsics, grasp plane offsets, ready pose, and gripper stroke. Automatically synchronizes changes to `default.yaml` on disk.
 
 ### 6.3 Interactive Spotlight Product Tour
 Triggered by the `[ ? Guide ]` button in the header bar.
@@ -481,13 +483,13 @@ Triggered by the `[ ? Guide ]` button in the header bar.
 ## 8. Testing, Verification & CLI Reference
 
 ### 8.1 Automated Test Suite Execution
-The repository includes a complete unittest suite (`77 tests`) covering camera focus, serial connection probing, ACK retries, 2D ray-plane geometry, and Web GUI APIs.
+The repository includes a complete unittest suite (`82 tests`) covering camera focus, serial connection probing, ACK retries, 2D ray-plane geometry, and Web GUI APIs.
 
 To execute tests cleanly, always set `PYTHONPATH` to prioritize `./scripts` and the internal SDK:
 
 ```bash
-# Run the entire test suite (all 77 tests)
-PYTHONPATH="sdk/reBotArm_control_py:." python3 -m unittest discover -s tests -v
+# Run the entire test suite (all 82 tests)
+PYTHONPATH="sdk/reBotArm_control_py:.:tests" python3 -m unittest discover -s tests -v
 
 # Run only Web Grasp GUI unit tests (30 tests)
 PYTHONPATH="sdk/reBotArm_control_py:." python3 -m unittest tests/test_web_grasp_gui.py -v

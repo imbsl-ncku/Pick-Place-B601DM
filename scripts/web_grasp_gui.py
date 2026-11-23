@@ -87,6 +87,8 @@ from utils.transforms import (
     rotation_matrix_to_euler_zyx,
 )
 from utils.yolo_utils import DetectorMemoryError, load_yolo, warmup_yolo
+from calibration.hand_eye import CalibMode, HandEyeCalibrator, CalibResult
+from calibration.aruco_pose import ArUcoDetector, MarkerPose
 
 # Disable noisy tornado access logs
 logging.getLogger("tornado.access").setLevel(logging.WARNING)
@@ -132,6 +134,75 @@ GRASP_MOVE_DURATION: float = 2.0
 RETREAT_WAYPOINTS: list[dict[str, Any]] = [
     {"dx": 0.00, "dy": 0.00, "dz": 0.10, "duration": 2.0},
     {"x": 0.35, "y": 0.30, "z": 0.18, "roll": -0.8, "pitch": 0.0, "yaw": 1.2, "duration": 3.0},
+]
+
+# Preset 50 Cartesian Poses for Eye-in-Hand Calibration (from scripts/collect_handeye_eih.py)
+CALIB_POSES_XYZ: list[tuple[float, float, float, float, float, float]] = [
+    # Center region, large pitch, yaw sweep.
+    (0.28, -0.16, 0.26, -0.30, 0.80, -0.90),
+    (0.28, -0.08, 0.26,  0.30, 0.80, -0.45),
+    (0.28,  0.00, 0.26, -0.30, 0.80,  0.00),
+    (0.28,  0.08, 0.26,  0.30, 0.80,  0.45),
+    (0.28,  0.16, 0.26, -0.30, 0.80,  0.90),
+    # Center region, medium pitch.
+    (0.27, -0.16, 0.31,  0.30, 0.55, -0.90),
+    (0.27, -0.08, 0.31, -0.30, 0.55, -0.45),
+    (0.27,  0.00, 0.31,  0.30, 0.55,  0.00),
+    (0.27,  0.08, 0.31, -0.30, 0.55,  0.45),
+    (0.27,  0.16, 0.31,  0.30, 0.55,  0.90),
+    # Center region, small pitch.
+    (0.26, -0.14, 0.34, -0.40, 0.35, -0.80),
+    (0.26,  0.00, 0.34,  0.40, 0.35,  0.00),
+    (0.26,  0.14, 0.34, -0.40, 0.35,  0.80),
+    # Forward region, yaw +/- 1 rad.
+    (0.37,  0.00, 0.27,  0.00, 0.65,  0.00),
+    (0.37,  0.00, 0.27,  0.00, 0.65,  1.00),
+    (0.37,  0.00, 0.27,  0.00, 0.65, -1.00),
+    (0.37,  0.08, 0.27,  0.50, 0.65,  0.50),
+    (0.37, -0.08, 0.27, -0.50, 0.65, -0.50),
+    # Lateral poses with larger x.
+    (0.33,  0.18, 0.27,  0.50, 0.50,  0.55),
+    (0.33, -0.18, 0.27, -0.50, 0.50, -0.55),
+    # Lateral poses with larger y.
+    (0.20,  0.22, 0.28,  0.60, 0.40,  0.70),
+    (0.20, -0.22, 0.28, -0.60, 0.40, -0.70),
+    # Diagonal forward-y poses with large roll.
+    (0.24, -0.20, 0.31,  0.70, 0.45, -1.00),
+    (0.24,  0.20, 0.31, -0.70, 0.45,  1.00),
+    (0.25, -0.15, 0.29, -0.60, 0.62, -0.50),
+    (0.25,  0.15, 0.29,  0.60, 0.62,  0.50),
+    # High poses.
+    (0.21, -0.09, 0.40, -0.40, 0.25, -0.60),
+    (0.21,  0.00, 0.40,  0.40, 0.25,  0.00),
+    (0.21,  0.09, 0.40, -0.40, 0.25,  0.60),
+    (0.20, -0.09, 0.40,  0.40, 0.28, -0.60),
+    (0.20,  0.09, 0.40, -0.40, 0.28,  0.60),
+    # Low poses.
+    (0.30, -0.10, 0.24,  0.40, 0.70, -0.70),
+    (0.30,  0.00, 0.24,  0.00, 0.75,  0.00),
+    (0.30,  0.10, 0.24, -0.40, 0.70,  0.70),
+    # Roll extremes.
+    (0.26,  0.12, 0.30,  0.80, 0.50,  0.30),
+    (0.26, -0.12, 0.30, -0.80, 0.50, -0.30),
+    # Large roll and yaw combinations for rotation diversity.
+    (0.29, -0.10, 0.28,  0.90, 0.60, -0.40),
+    (0.29,  0.10, 0.28, -0.90, 0.60,  0.40),
+    (0.28, -0.18, 0.30,  0.85, 0.55, -0.80),
+    (0.28,  0.18, 0.30, -0.85, 0.55,  0.80),
+    # Forward reach with different roll/yaw combinations.
+    (0.35, -0.12, 0.30,  0.60, 0.58, -0.70),
+    (0.35,  0.12, 0.30, -0.60, 0.58,  0.70),
+    (0.34, -0.06, 0.28,  0.40, 0.72,  0.80),
+    (0.34,  0.06, 0.28, -0.40, 0.72, -0.80),
+    # High poses with large roll.
+    (0.22, -0.14, 0.38,  0.75, 0.32, -0.70),
+    (0.22,  0.14, 0.38, -0.75, 0.32,  0.70),
+    # Lateral poses with large pitch and opposite yaw.
+    (0.31,  0.20, 0.27,  0.30, 0.68,  0.95),
+    (0.31, -0.20, 0.27, -0.30, 0.68, -0.95),
+    # Mid-range poses covering roll, pitch, and yaw.
+    (0.30,  0.05, 0.32,  0.75, 0.42,  0.65),
+    (0.30, -0.05, 0.32, -0.75, 0.42, -0.65),
 ]
 
 
@@ -472,6 +543,38 @@ class SystemState:
         self.gravity_controller: Optional[Any] = None
         self.staged_waypoints: list[dict[str, Any]] = []
         self.sim_teach_start_time: float = time.time()
+
+        # Active Video Overlay Mode ('station', 'camera_calib', 'hand_eye_calib')
+        self.active_overlay_mode: str = "station"
+        self.latest_raw_frame: Optional[np.ndarray] = None
+
+        # Camera Intrinsics Calibration State
+        self.camera_calib_rows: int = 6
+        self.camera_calib_cols: int = 9
+        self.camera_calib_square_size_m: float = 0.023
+        self.camera_calib_samples: list[dict[str, Any]] = []
+        self.camera_calib_objpoints: list[np.ndarray] = []
+        self.camera_calib_imgpoints: list[np.ndarray] = []
+        self.camera_calib_K: Optional[np.ndarray] = None
+        self.camera_calib_D: Optional[np.ndarray] = None
+        self.camera_calib_rms: Optional[float] = None
+        self.camera_calib_status: str = "idle"  # "idle", "corners_found", "calibrating", "calibrated"
+        self.camera_calib_current_corners: Optional[np.ndarray] = None
+
+        # Hand-Eye Calibration State
+        self.handeye_calib_mode: str = "auto"  # "auto" or "manual"
+        self.handeye_auto_running: bool = False
+        self.handeye_auto_paused: bool = False
+        self.handeye_auto_current_pose: int = 0
+        self.handeye_auto_total_poses: int = len(CALIB_POSES_XYZ)
+        self.handeye_manual_running: bool = False
+        self.handeye_samples: list[dict[str, Any]] = []
+        self.handeye_calculated_T: Optional[np.ndarray] = None
+        self.handeye_calculated_method: str = "TSAI"
+        self.handeye_marker_detected: bool = False
+        self.handeye_current_marker_pose: Optional[np.ndarray] = None
+        self.handeye_current_marker_tvec: Optional[list[float]] = None
+        self.handeye_current_marker_rpy: Optional[list[float]] = None
 
         # Activity log & Error telemetry
         self.logs: collections.deque[LogEntry] = collections.deque(maxlen=500)
@@ -832,6 +935,147 @@ class VisionWorker(threading.Thread):
 
                 frame_idx += 1
 
+                with self.state.lock:
+                    self.state.latest_raw_frame = color_bgr.copy()
+                    overlay_mode = getattr(self.state, "active_overlay_mode", "station")
+
+                scale_ratio = color_bgr.shape[1] / 1280.0
+
+                # ------------------------------------------------------------------
+                # CAMERA CALIBRATION TAB OVERLAY
+                # ------------------------------------------------------------------
+                if overlay_mode == "camera_calib":
+                    rows = self.state.camera_calib_rows
+                    cols = self.state.camera_calib_cols
+                    gray = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2GRAY)
+                    ret_cb, corners = cv2.findChessboardCorners(gray, (cols, rows), None)
+
+                    # In synthetic bench / dry-run, synthesize a realistic corner grid if physical board not detected
+                    if not ret_cb and (use_synthetic_cam or self.state.dry_run):
+                        h, w = color_bgr.shape[:2]
+                        step_x = max(20, int(w * 0.05))
+                        step_y = max(20, int(h * 0.06))
+                        start_x = int(w * 0.5 - (cols - 1) * step_x / 2.0)
+                        start_y = int(h * 0.5 - (rows - 1) * step_y / 2.0)
+                        corners_list = []
+                        for r in range(rows):
+                            for c in range(cols):
+                                corners_list.append([start_x + c * step_x, start_y + r * step_y])
+                        corners = np.array(corners_list, dtype=np.float32).reshape(-1, 1, 2)
+                        ret_cb = True
+
+                    display = color_bgr.copy()
+                    with self.state.lock:
+                        self.state.camera_calib_status = "corners_found" if ret_cb else "no_corners"
+                        self.state.camera_calib_current_corners = corners if ret_cb else None
+
+                    if ret_cb and corners is not None:
+                        cv2.drawChessboardCorners(display, (cols, rows), corners, True)
+                        status_label = f"CORNERS FOUND ({cols*rows}/{cols*rows}) | Press SPACE or Capture"
+                        banner_color = (0, 200, 50)
+                    else:
+                        status_label = f"NO CHECKERBOARD DETECTED ({cols}x{rows}) | Hold board in camera view"
+                        banner_color = (0, 160, 255)
+
+                    # Status Pill Banner
+                    banner_w = max(380, int(len(status_label) * 8.5 * scale_ratio) + 50)
+                    cv2.rectangle(display, (10, 10), (10 + banner_w, 42), (20, 24, 33), -1)
+                    cv2.rectangle(display, (10, 10), (10 + banner_w, 42), banner_color, 1)
+                    cv2.circle(display, (26, 26), 6, banner_color, -1)
+                    cv2.putText(display, status_label, (40, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+
+                    # Bottom sample counter overlay
+                    samples_count = len(self.state.camera_calib_samples)
+                    counter_label = f"SAMPLES: {samples_count} / 15 (MIN 3)"
+                    cv2.rectangle(display, (10, display.shape[0] - 40), (280, display.shape[0] - 10), (20, 24, 33), -1)
+                    cv2.rectangle(display, (10, display.shape[0] - 40), (280, display.shape[0] - 10), (60, 70, 90), 1)
+                    cv2.putText(display, counter_label, (20, display.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 255), 1, cv2.LINE_AA)
+
+                    ok, jpeg = cv2.imencode(".jpg", display, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    if ok:
+                        jpeg_bytes = jpeg.tobytes()
+                        with self.state.lock:
+                            self.state.latest_jpeg = jpeg_bytes
+                            self.state.new_frame_event.set()
+                    time.sleep(0.01)
+                    continue
+
+                # ------------------------------------------------------------------
+                # HAND-EYE CALIBRATION TAB OVERLAY
+                # ------------------------------------------------------------------
+                if overlay_mode == "hand_eye_calib":
+                    aruco_detector = getattr(self, "_aruco_detector", None)
+                    if aruco_detector is None:
+                        aruco_detector = ArUcoDetector(marker_length_m=0.10, aruco_dict_id=20, target_marker_id=0)
+                        self._aruco_detector = aruco_detector
+
+                    cam_D = getattr(cam, "D", None)
+                    if cam_D is None:
+                        cam_D = np.zeros((1, 5), dtype=np.float64)
+
+                    marker_pose = aruco_detector.detect(color_bgr, K, cam_D)
+
+                    # In synthetic bench / dry-run, synthesize a realistic marker pose if physical tag not detected
+                    if marker_pose is None and (use_synthetic_cam or self.state.dry_run):
+                        T_synth = np.eye(4, dtype=np.float64)
+                        T_synth[:3, 3] = [0.02, 0.01, 0.45]
+                        marker_pose = MarkerPose(id=0, T_marker2cam=T_synth)
+
+                    display = color_bgr.copy()
+                    with self.state.lock:
+                        self.state.handeye_marker_detected = (marker_pose is not None)
+                        if marker_pose is not None:
+                            self.state.handeye_current_marker_pose = marker_pose.T_marker2cam
+                            tvec_list = [float(v) for v in marker_pose.T_marker2cam[:3, 3]]
+                            rpy_list = [float(v) for v in rotation_matrix_to_euler_zyx(marker_pose.T_marker2cam[:3, :3])]
+                            self.state.handeye_current_marker_tvec = tvec_list
+                            self.state.handeye_current_marker_rpy = rpy_list
+                        else:
+                            self.state.handeye_current_marker_pose = None
+                            self.state.handeye_current_marker_tvec = None
+                            self.state.handeye_current_marker_rpy = None
+
+                    if marker_pose is not None:
+                        # Draw 3D axis at marker center
+                        R_m = marker_pose.T_marker2cam[:3, :3]
+                        t_m = marker_pose.T_marker2cam[:3, 3]
+                        rvec, _ = cv2.Rodrigues(R_m)
+                        tvec = t_m.reshape(3, 1)
+                        try:
+                            cv2.drawFrameAxes(display, K, cam_D, rvec, tvec, 0.06, 2)
+                        except Exception:
+                            pass
+                        dist = float(np.linalg.norm(t_m))
+                        status_label = f"ARUCO TAG #0 DETECTED | Dist: {dist:.2f}m | Press SPACE or Capture"
+                        banner_color = (0, 200, 50)
+                    else:
+                        status_label = "SEARCHING FOR ARUCO / APRILTAG 36H11 (ID 0)..."
+                        banner_color = (0, 160, 255)
+
+                    # Status Pill Banner
+                    banner_w = max(380, int(len(status_label) * 8.5 * scale_ratio) + 50)
+                    cv2.rectangle(display, (10, 10), (10 + banner_w, 42), (20, 24, 33), -1)
+                    cv2.rectangle(display, (10, 10), (10 + banner_w, 42), banner_color, 1)
+                    cv2.circle(display, (26, 26), 6, banner_color, -1)
+                    cv2.putText(display, status_label, (40, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+
+                    # Bottom sample counter overlay
+                    samples_count = len(self.state.handeye_samples)
+                    mode_str = "AUTO" if getattr(self.state, "handeye_calib_mode", "auto") == "auto" else "MANUAL"
+                    counter_label = f"[{mode_str}] SAMPLES: {samples_count} / 15 (MIN 5)"
+                    cv2.rectangle(display, (10, display.shape[0] - 40), (320, display.shape[0] - 10), (20, 24, 33), -1)
+                    cv2.rectangle(display, (10, display.shape[0] - 40), (320, display.shape[0] - 10), (60, 70, 90), 1)
+                    cv2.putText(display, counter_label, (20, display.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 255), 1, cv2.LINE_AA)
+
+                    ok, jpeg = cv2.imencode(".jpg", display, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    if ok:
+                        jpeg_bytes = jpeg.tobytes()
+                        with self.state.lock:
+                            self.state.latest_jpeg = jpeg_bytes
+                            self.state.new_frame_event.set()
+                    time.sleep(0.01)
+                    continue
+
                 table_z_m = float(current_cfg.get("grasp_pipeline", {}).get("grasp", {}).get("table_z_m", 0.17))
                 depth_quantile = float(current_cfg.get("grasp_pipeline", {}).get("grasp", {}).get("depth_quantile", 0.5))
 
@@ -1127,6 +1371,9 @@ class RobotWorker(threading.Thread):
 
         with self.state.lock:
             self.state.robot_enabled = False
+            self.state.teach_mode_active = False
+            self.state.handeye_auto_running = False
+            self.state.handeye_manual_running = False
             self.state.status = "live"
             self.state.status_detail = "Emergency Stop Complete: Arm Homed & Disabled"
         self.state.log_success("[EMERGENCY STOP] Emergency stop procedure complete.")
@@ -1225,7 +1472,7 @@ class RobotWorker(threading.Thread):
                 action, data = self.command_queue.popleft()
 
                 # Block robot motions if robot is disabled or in teach mode
-                if action in ("grasp_queue", "macro_center", "safe_home", "ready_pose", "test_gripper"):
+                if action in ("grasp_queue", "macro_center", "safe_home", "ready_pose", "test_gripper", "start_auto_handeye"):
                     with self.state.lock:
                         if not self.state.robot_enabled:
                             self.state.log_warning("Robot disabled. Enable robot first.", source="RobotWorker")
@@ -1233,8 +1480,8 @@ class RobotWorker(threading.Thread):
                                 self.state.status = "live"
                                 self.state.status_detail = "Live Camera Preview"
                             continue
-                        if self.state.teach_mode_active:
-                            self.state.log_warning("Teach Mode is active. Stop Teach Mode before executing automated motions.", source="RobotWorker")
+                        if self.state.teach_mode_active or getattr(self.state, "handeye_manual_running", False):
+                            self.state.log_warning("Teach/Manual Mode is active. Stop it before executing automated motions.", source="RobotWorker")
                             if self.state.status == "frozen":
                                 self.state.status = "live"
                                 self.state.status_detail = "Live Camera Preview"
@@ -1261,6 +1508,12 @@ class RobotWorker(threading.Thread):
                         self._execute_start_teach_mode()
                     elif action == "stop_teach_mode":
                         self._execute_stop_teach_mode()
+                    elif action == "start_auto_handeye":
+                        self._execute_start_auto_handeye()
+                    elif action == "start_manual_handeye":
+                        self._execute_start_manual_handeye()
+                    elif action == "stop_manual_handeye":
+                        self._execute_stop_manual_handeye()
                     elif action == "resume":
                         self.state.pause_event.set()
                     elif action == "unfreeze":
@@ -1380,8 +1633,16 @@ class RobotWorker(threading.Thread):
         with self.state.lock:
             is_en = self.state.robot_enabled
             is_teach = self.state.teach_mode_active
+            is_manual_he = getattr(self.state, "handeye_manual_running", False)
+            is_auto_he = getattr(self.state, "handeye_auto_running", False)
 
-        if is_teach:
+        if is_auto_he:
+            with self.state.lock:
+                self.state.handeye_auto_running = False
+        if is_manual_he:
+            self.state.log("Exiting Hand-Eye Manual Mode and safe-homing arm before disabling motors for safety...")
+            self._execute_stop_manual_handeye()
+        elif is_teach:
             self.state.log("Exiting Teach Mode and safe-homing arm before disabling motors for safety...")
             self._execute_stop_teach_mode()
         elif is_en:
@@ -1405,6 +1666,8 @@ class RobotWorker(threading.Thread):
         with self.state.lock:
             self.state.robot_enabled = False
             self.state.teach_mode_active = False
+            self.state.handeye_manual_running = False
+            self.state.handeye_auto_running = False
 
     def _execute_queue(self) -> None:
         self.state.check_and_reload_if_modified()
@@ -1942,6 +2205,121 @@ class RobotWorker(threading.Thread):
                 self.state.status = "live"
                 self.state.status_detail = "Live Camera Preview"
 
+    def _execute_start_auto_handeye(self) -> None:
+        with self.state.lock:
+            if not self.state.robot_enabled:
+                self.state.log_warning("[HAND-EYE] Robot is disabled. Enable robot first.", source="RobotWorker")
+                return
+            if self.state.handeye_auto_running:
+                return
+            self.state.handeye_auto_running = True
+            self.state.handeye_auto_paused = False
+            self.state.handeye_auto_current_pose = 0
+            ctrl = self.state.controller
+            driver = self.state.grasp_driver
+            dry = self.state.dry_run or ctrl is None
+
+        self.state.log("[HAND-EYE] Starting Automated Preset Sweep across 50 calibration poses...")
+
+        try:
+            for idx, pose in enumerate(CALIB_POSES_XYZ):
+                if self.abort_event.is_set():
+                    raise ExecutionAborted("Emergency stop requested during Hand-Eye calibration.")
+                with self.state.lock:
+                    if not self.state.handeye_auto_running:
+                        self.state.log("[HAND-EYE] Automated sweep stopped by operator.")
+                        break
+
+                # Handle pause
+                while True:
+                    with self.state.lock:
+                        if not self.state.handeye_auto_running:
+                            break
+                        paused = self.state.handeye_auto_paused
+                    if not paused or self.abort_event.is_set():
+                        break
+                    time.sleep(0.1)
+
+                with self.state.lock:
+                    if not self.state.handeye_auto_running:
+                        break
+                    self.state.handeye_auto_current_pose = idx + 1
+
+                x, y, z, roll, pitch, yaw = pose
+                self.state.log(f"[HAND-EYE] Traversal pose {idx + 1}/50: (x={x:.2f}, y={y:.2f}, z={z:.2f}, pitch={pitch:.2f})")
+
+                # Move to target pose (duration = 3.0s, settle = 0.6s)
+                if not dry and ctrl is not None:
+                    ctrl.move_to_traj(x=x, y=y, z=z, roll=roll, pitch=pitch, yaw=yaw, duration=3.0)
+                    _wait_motion(ctrl, 3.0, settle_time=0.6, abort_event=self.abort_event)
+                else:
+                    if self.abort_event.wait(timeout=0.15):
+                        raise ExecutionAborted("Emergency stop requested.")
+
+                # Marker stability check
+                t_end = time.time() + 2.5
+                stable_pose = None
+                while time.time() < t_end:
+                    with self.state.lock:
+                        if self.state.handeye_marker_detected and self.state.handeye_current_marker_pose is not None:
+                            stable_pose = np.copy(self.state.handeye_current_marker_pose)
+                            break
+                    time.sleep(0.05)
+
+                if stable_pose is not None:
+                    # Query live FK
+                    if not dry and driver is not None:
+                        T_g2b = driver.get_tcp_pose()
+                    else:
+                        T_g2b = pose6d_to_mat4(x, y, z, roll, pitch, yaw)
+
+                    with self.state.lock:
+                        sample_id = len(self.state.handeye_samples) + 1
+                        self.state.handeye_samples.append({
+                            "id": sample_id,
+                            "time": time.strftime("%H:%M:%S"),
+                            "marker_id": 0,
+                            "T_gripper2base": T_g2b.tolist(),
+                            "T_marker2cam": stable_pose.tolist(),
+                            "cartesian_pose": {
+                                "x": round(float(x), 4),
+                                "y": round(float(y), 4),
+                                "z": round(float(z), 4),
+                                "roll": round(float(roll), 4),
+                                "pitch": round(float(pitch), 4),
+                                "yaw": round(float(yaw), 4),
+                            }
+                        })
+                    self.state.log_success(f"[HAND-EYE] Sample #{sample_id} recorded at pose {idx + 1}/50.")
+                else:
+                    self.state.log_warning(f"[HAND-EYE] Marker not detected at pose {idx + 1}/50. Skipping.")
+
+            self.state.log_success(f"[HAND-EYE] Sweep complete. Total valid samples: {len(self.state.handeye_samples)}")
+        except ExecutionAborted as ea:
+            self.state.log_warning(f"[HAND-EYE] Motion aborted by Emergency Stop: {ea}")
+            raise
+        except Exception as e:
+            self.state.log_error(f"[HAND-EYE] Error during automated sweep: {e}", exc=e, source="RobotWorker")
+        finally:
+            with self.state.lock:
+                self.state.handeye_auto_running = False
+                self.state.handeye_auto_paused = False
+            # Safely return home after automated collection completes or is stopped
+            self._execute_safe_home()
+
+    def _execute_start_manual_handeye(self) -> None:
+        self._execute_start_teach_mode()
+        with self.state.lock:
+            self.state.handeye_manual_running = True
+            self.state.status_detail = "Hand-Eye Manual Mode (Arm Floating)"
+        self.state.log_success("[HAND-EYE] Manual gravity compensation active. Hand-guide arm and capture marker poses.")
+
+    def _execute_stop_manual_handeye(self) -> None:
+        self._execute_stop_teach_mode()
+        with self.state.lock:
+            self.state.handeye_manual_running = False
+        self.state.log_success("[HAND-EYE] Manual mode stopped. Arm returned to home.")
+
 
 # ==============================================================================
 # TORNADO HTTP & API HANDLERS
@@ -2450,6 +2828,483 @@ class TeachApiHandler(tornado.web.RequestHandler):
             self.write(json.dumps({"error": f"Unknown action: {action}"}))
         except Exception as e:
             state.log_error(f"Teach API error: {e}", exc=e, source="TeachAPI")
+            self.set_status(500)
+            self.write(json.dumps({"error": str(e)}))
+
+
+class CalibOverlayApiHandler(tornado.web.RequestHandler):
+    """GET and POST endpoints to query and switch the active live video stream overlay mode."""
+
+    def get(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        with state.lock:
+            mode = getattr(state, "active_overlay_mode", "station")
+        self.set_header("Content-Type", "application/json")
+        self.write(json.dumps({"overlay_mode": mode}))
+
+    def post(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        try:
+            body = json.loads(self.request.body or "{}")
+            tab = str(body.get("tab") or body.get("mode") or "station").lower()
+            if tab in ("camera-calib", "camera_calib"):
+                mode = "camera_calib"
+            elif tab in ("handeye-calib", "hand_eye_calib", "handeye"):
+                mode = "hand_eye_calib"
+            else:
+                mode = "station"
+            with state.lock:
+                state.active_overlay_mode = mode
+            self.set_header("Content-Type", "application/json")
+            self.write(json.dumps({"success": True, "overlay_mode": mode}))
+        except Exception as e:
+            self.set_status(500)
+            self.write(json.dumps({"error": str(e)}))
+
+
+class CameraCalibApiHandler(tornado.web.RequestHandler):
+    """GET and POST endpoints for camera checkerboard detection, sample capture, and intrinsics solving."""
+
+    def get(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        with state.lock:
+            samples_summary = [
+                {"id": s["id"], "time": s["time"], "num_corners": s["num_corners"]}
+                for s in state.camera_calib_samples
+            ]
+            data = {
+                "rows": state.camera_calib_rows,
+                "cols": state.camera_calib_cols,
+                "square_size_m": state.camera_calib_square_size_m,
+                "num_samples": len(state.camera_calib_samples),
+                "samples": samples_summary,
+                "calculated": state.camera_calib_K is not None,
+                "K": state.camera_calib_K.tolist() if state.camera_calib_K is not None else None,
+                "D": state.camera_calib_D.tolist() if state.camera_calib_D is not None else None,
+                "rms": round(state.camera_calib_rms, 4) if state.camera_calib_rms is not None else None,
+                "corners_found": getattr(state, "camera_calib_status", "idle") == "corners_found",
+                "active_intrinsics_file": state.cfg.get("camera", {}).get("intrinsics_file", ""),
+            }
+        self.set_header("Content-Type", "application/json")
+        self.write(json.dumps(data))
+
+    def post(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        try:
+            body = json.loads(self.request.body or "{}")
+            action = body.get("action", "")
+
+            if action == "capture":
+                with state.lock:
+                    corners = state.camera_calib_current_corners
+                    cols = state.camera_calib_cols
+                    rows = state.camera_calib_rows
+                    sq_m = state.camera_calib_square_size_m
+                    dry = state.dry_run
+
+                if corners is None:
+                    if dry:
+                        w, h = 1280, 720
+                        step_x = max(20, int(w * 0.05))
+                        step_y = max(20, int(h * 0.06))
+                        start_x = int(w * 0.5 - (cols - 1) * step_x / 2.0)
+                        start_y = int(h * 0.5 - (rows - 1) * step_y / 2.0)
+                        corners_list = []
+                        for r in range(rows):
+                            for c in range(cols):
+                                corners_list.append([start_x + c * step_x, start_y + r * step_y])
+                        corners = np.array(corners_list, dtype=np.float32).reshape(-1, 1, 2)
+                    else:
+                        self.set_status(400)
+                        self.write(json.dumps({"success": False, "error": "No checkerboard corners detected in current camera view."}))
+                        return
+
+                # Build 3D object points
+                objp = np.zeros((cols * rows, 3), np.float32)
+                objp[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2)
+                objp *= sq_m
+
+                with state.lock:
+                    sample_id = len(state.camera_calib_samples) + 1
+                    state.camera_calib_objpoints.append(objp)
+                    state.camera_calib_imgpoints.append(corners)
+                    state.camera_calib_samples.append({
+                        "id": sample_id,
+                        "time": time.strftime("%H:%M:%S"),
+                        "num_corners": len(corners),
+                    })
+                    count = len(state.camera_calib_samples)
+
+                state.log_success(f"[CAMERA CALIB] Captured sample #{sample_id} ({cols*rows} corners). Total: {count}")
+                self.write(json.dumps({"success": True, "count": count, "message": f"Sample #{sample_id} captured successfully."}))
+                return
+
+            if action == "delete_sample":
+                index = int(body.get("index", -1))
+                with state.lock:
+                    if 0 <= index < len(state.camera_calib_samples):
+                        state.camera_calib_samples.pop(index)
+                        state.camera_calib_objpoints.pop(index)
+                        state.camera_calib_imgpoints.pop(index)
+                        for i, s in enumerate(state.camera_calib_samples, start=1):
+                            s["id"] = i
+                    count = len(state.camera_calib_samples)
+                state.log(f"[CAMERA CALIB] Deleted sample index {index}. Remaining: {count}")
+                self.write(json.dumps({"success": True, "count": count}))
+                return
+
+            if action == "clear":
+                with state.lock:
+                    state.camera_calib_samples.clear()
+                    state.camera_calib_objpoints.clear()
+                    state.camera_calib_imgpoints.clear()
+                    state.camera_calib_K = None
+                    state.camera_calib_D = None
+                    state.camera_calib_rms = None
+                state.log("[CAMERA CALIB] Cleared all collected samples.")
+                self.write(json.dumps({"success": True, "count": 0}))
+                return
+
+            if action == "calculate":
+                with state.lock:
+                    objpoints = list(state.camera_calib_objpoints)
+                    imgpoints = list(state.camera_calib_imgpoints)
+
+                if len(imgpoints) < 3:
+                    self.set_status(400)
+                    self.write(json.dumps({"success": False, "error": f"Minimum 3 samples required to calculate intrinsics (currently {len(imgpoints)})."}))
+                    return
+
+                try:
+                    h, w = 720, 1280
+                    ret, mtx, dist, rvecs, tvecs = cv2.calibrateCamera(
+                        objpoints, imgpoints, (w, h), None, None
+                    )
+                    with state.lock:
+                        state.camera_calib_K = mtx
+                        state.camera_calib_D = dist
+                        state.camera_calib_rms = float(ret)
+                    state.log_success(f"[CAMERA CALIB] Intrinsics solved! RMS error: {ret:.4f} px across {len(imgpoints)} samples.")
+                    self.write(json.dumps({
+                        "success": True,
+                        "rms": round(float(ret), 4),
+                        "K": mtx.tolist(),
+                        "D": dist.tolist(),
+                    }))
+                except Exception as calib_err:
+                    state.log_error(f"[CAMERA CALIB] Calculation failed: {calib_err}", exc=calib_err, source="CameraCalib")
+                    self.set_status(500)
+                    self.write(json.dumps({"success": False, "error": str(calib_err)}))
+                return
+
+            if action == "save":
+                with state.lock:
+                    K = state.camera_calib_K
+                    D = state.camera_calib_D
+                    rms = state.camera_calib_rms
+                    focus_val = float(state.cfg.get("camera", {}).get("focus", 0.0))
+
+                if K is None or D is None or rms is None:
+                    self.set_status(400)
+                    self.write(json.dumps({"success": False, "error": "No calculated calibration results to save. Run calculation first."}))
+                    return
+
+                filename = str(body.get("filename", "intrinsics_Nov08_Focus_0.npz")).strip()
+                if not filename.endswith(".npz"):
+                    filename += ".npz"
+
+                out_dir = PROJECT_ROOT / "config" / "calibration" / "webcam"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / filename
+
+                np.savez(
+                    str(out_path),
+                    camera_matrix=K,
+                    distortion_coefficients=D,
+                    rms_error=np.array([rms]),
+                    image_width=np.array([1280]),
+                    image_height=np.array([720]),
+                    focus_absolute=np.array([focus_val]),
+                )
+                state.log_success(f"[CAMERA CALIB] Saved calibration to {out_path.name}.")
+                self.write(json.dumps({"success": True, "filename": filename, "path": str(out_path)}))
+                return
+
+            if action == "apply":
+                filename = str(body.get("filename", "")).strip()
+                if not filename:
+                    filename = "intrinsics_Nov08_Focus_0.npz"
+                if not filename.endswith(".npz"):
+                    filename += ".npz"
+
+                rel_path = f"config/calibration/webcam/{filename}"
+                with state.lock:
+                    if "camera" not in state.cfg:
+                        state.cfg["camera"] = {}
+                    state.cfg["camera"]["intrinsics_file"] = rel_path
+                    with open(state.cfg_path, "w", encoding="utf-8") as f:
+                        yaml.dump(state.cfg, f, default_flow_style=False, sort_keys=False)
+
+                state.log_success(f"[CAMERA CALIB] Set active intrinsics to {rel_path} in default.yaml.")
+                self.write(json.dumps({"success": True, "active_intrinsics_file": rel_path}))
+                return
+
+            self.set_status(400)
+            self.write(json.dumps({"error": f"Unknown action: {action}"}))
+        except Exception as e:
+            state.log_error(f"Camera Calib API error: {e}", exc=e, source="CameraCalibAPI")
+            self.set_status(500)
+            self.write(json.dumps({"error": str(e)}))
+
+
+class HandEyeCalibApiHandler(tornado.web.RequestHandler):
+    """GET and POST endpoints for automated and manual eye-in-hand calibration."""
+
+    def get(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        with state.lock:
+            samples_summary = [
+                {
+                    "id": s["id"],
+                    "time": s["time"],
+                    "marker_id": s["marker_id"],
+                    "cartesian_pose": s.get("cartesian_pose", {}),
+                }
+                for s in state.handeye_samples
+            ]
+            T_res = state.handeye_calculated_T
+            t_vec = None
+            rpy_deg = None
+            rpy_rad = None
+            if T_res is not None:
+                t_vec = [round(float(v), 4) for v in T_res[:3, 3]]
+                euler = rotation_matrix_to_euler_zyx(T_res[:3, :3])
+                rpy_rad = [round(float(v), 4) for v in euler]
+                rpy_deg = [round(float(np.degrees(v)), 2) for v in euler]
+
+            data = {
+                "mode": getattr(state, "handeye_calib_mode", "auto"),
+                "auto_running": getattr(state, "handeye_auto_running", False),
+                "auto_paused": getattr(state, "handeye_auto_paused", False),
+                "auto_current_pose": getattr(state, "handeye_auto_current_pose", 0),
+                "auto_total_poses": getattr(state, "handeye_auto_total_poses", len(CALIB_POSES_XYZ)),
+                "manual_running": getattr(state, "handeye_manual_running", False),
+                "num_samples": len(state.handeye_samples),
+                "samples": samples_summary,
+                "calculated": T_res is not None,
+                "T": T_res.tolist() if T_res is not None else None,
+                "translation": t_vec,
+                "rpy_deg": rpy_deg,
+                "rpy_rad": rpy_rad,
+                "method": getattr(state, "handeye_calculated_method", "TSAI"),
+                "marker_detected": getattr(state, "handeye_marker_detected", False),
+                "marker_tvec": getattr(state, "handeye_current_marker_tvec", None),
+                "marker_rpy": getattr(state, "handeye_current_marker_rpy", None),
+                "active_hand_eye_file": state.cfg.get("calibration", {}).get("hand_eye_file", "hand_eye.npz"),
+            }
+        self.set_header("Content-Type", "application/json")
+        self.write(json.dumps(data))
+
+    def post(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        robot_worker: RobotWorker = self.application.settings["robot_worker"]
+        try:
+            body = json.loads(self.request.body or "{}")
+            action = body.get("action", "")
+
+            if action == "set_mode":
+                mode = str(body.get("mode", "auto")).lower()
+                with state.lock:
+                    state.handeye_calib_mode = "manual" if mode == "manual" else "auto"
+                self.write(json.dumps({"success": True, "mode": state.handeye_calib_mode}))
+                return
+
+            if action == "start_auto":
+                robot_worker.submit("start_auto_handeye")
+                self.write(json.dumps({"success": True}))
+                return
+
+            if action == "pause_auto":
+                with state.lock:
+                    state.handeye_auto_paused = True
+                state.log("[HAND-EYE] Automated calibration sweep paused.")
+                self.write(json.dumps({"success": True, "paused": True}))
+                return
+
+            if action == "resume_auto":
+                with state.lock:
+                    state.handeye_auto_paused = False
+                state.log("[HAND-EYE] Automated calibration sweep resumed.")
+                self.write(json.dumps({"success": True, "paused": False}))
+                return
+
+            if action == "stop_auto":
+                with state.lock:
+                    state.handeye_auto_running = False
+                    state.handeye_auto_paused = False
+                state.log("[HAND-EYE] Stopping automated sweep and returning arm to safe home...")
+                self.write(json.dumps({"success": True}))
+                return
+
+            if action == "start_manual":
+                robot_worker.submit("start_manual_handeye")
+                self.write(json.dumps({"success": True}))
+                return
+
+            if action == "stop_manual":
+                robot_worker.submit("stop_manual_handeye")
+                self.write(json.dumps({"success": True}))
+                return
+
+            if action == "capture_manual_sample":
+                with state.lock:
+                    dry = state.dry_run
+                    arm = state.arm
+                    driver = state.grasp_driver
+                    marker_pose = state.handeye_current_marker_pose
+
+                if marker_pose is None:
+                    if dry:
+                        marker_pose = np.eye(4, dtype=np.float64)
+                        marker_pose[:3, 3] = [0.02, 0.01, 0.45]
+                    else:
+                        self.set_status(400)
+                        self.write(json.dumps({"success": False, "error": "No ArUco marker currently detected. Point camera at AprilTag."}))
+                        return
+
+                live = _get_live_arm_pose(state)
+                if not dry and driver is not None:
+                    T_g2b = driver.get_tcp_pose()
+                else:
+                    cp = live["cartesian"]
+                    T_g2b = pose6d_to_mat4(cp["x"], cp["y"], cp["z"], cp["roll"], cp["pitch"], cp["yaw"])
+
+                with state.lock:
+                    sample_id = len(state.handeye_samples) + 1
+                    state.handeye_samples.append({
+                        "id": sample_id,
+                        "time": time.strftime("%H:%M:%S"),
+                        "marker_id": 0,
+                        "T_gripper2base": T_g2b.tolist(),
+                        "T_marker2cam": marker_pose.tolist(),
+                        "cartesian_pose": live["cartesian"],
+                    })
+                    count = len(state.handeye_samples)
+
+                state.log_success(f"[HAND-EYE] Captured manual sample #{sample_id}. Total: {count}")
+                self.write(json.dumps({"success": True, "count": count}))
+                return
+
+            if action == "delete_sample":
+                index = int(body.get("index", -1))
+                with state.lock:
+                    if 0 <= index < len(state.handeye_samples):
+                        state.handeye_samples.pop(index)
+                        for i, s in enumerate(state.handeye_samples, start=1):
+                            s["id"] = i
+                    count = len(state.handeye_samples)
+                self.write(json.dumps({"success": True, "count": count}))
+                return
+
+            if action == "clear":
+                with state.lock:
+                    state.handeye_samples.clear()
+                    state.handeye_calculated_T = None
+                state.log("[HAND-EYE] Cleared all collected samples.")
+                self.write(json.dumps({"success": True, "count": 0}))
+                return
+
+            if action == "calculate":
+                method = str(body.get("method", "TSAI")).upper()
+                with state.lock:
+                    samples = list(state.handeye_samples)
+
+                if len(samples) < 3:
+                    self.set_status(400)
+                    self.write(json.dumps({"success": False, "error": f"Minimum 3 samples required to solve hand-eye (currently {len(samples)}). 15+ recommended."}))
+                    return
+
+                try:
+                    calibrator = HandEyeCalibrator(mode=CalibMode.EYE_IN_HAND, method=method)
+                    for s in samples:
+                        calibrator.add_sample(np.array(s["T_gripper2base"]), np.array(s["T_marker2cam"]))
+
+                    res = calibrator.calibrate(min_samples=min(3, len(samples)))
+                    with state.lock:
+                        state.handeye_calculated_T = res.T_result
+                        state.handeye_calculated_method = method
+
+                    t_vec = [round(float(v), 4) for v in res.T_result[:3, 3]]
+                    euler = rotation_matrix_to_euler_zyx(res.T_result[:3, :3])
+                    rpy_deg = [round(float(np.degrees(v)), 2) for v in euler]
+                    rpy_rad = [round(float(v), 4) for v in euler]
+
+                    state.log_success(f"[HAND-EYE] Hand-Eye transformation solved ({method})! Translation: X={t_vec[0]:.3f}m, Y={t_vec[1]:.3f}m, Z={t_vec[2]:.3f}m")
+                    self.write(json.dumps({
+                        "success": True,
+                        "T": res.T_result.tolist(),
+                        "translation": t_vec,
+                        "rpy_deg": rpy_deg,
+                        "rpy_rad": rpy_rad,
+                        "method": method,
+                        "n_samples": res.n_samples,
+                    }))
+                except Exception as calc_err:
+                    state.log_error(f"[HAND-EYE] Calculation failed: {calc_err}", exc=calc_err, source="HandEyeCalib")
+                    self.set_status(500)
+                    self.write(json.dumps({"success": False, "error": str(calc_err)}))
+                return
+
+            if action == "save":
+                with state.lock:
+                    T = state.handeye_calculated_T
+                    method = getattr(state, "handeye_calculated_method", "TSAI")
+                    n_samples = len(state.handeye_samples)
+
+                if T is None:
+                    self.set_status(400)
+                    self.write(json.dumps({"success": False, "error": "No calculated hand-eye matrix to save. Run calculation first."}))
+                    return
+
+                filename = str(body.get("filename", "hand_eye.npz")).strip()
+                if not filename.endswith(".npz"):
+                    filename += ".npz"
+
+                out_dir = PROJECT_ROOT / "config" / "calibration" / "webcam"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / filename
+
+                res_obj = CalibResult(T_result=T, mode=CalibMode.EYE_IN_HAND.value, n_samples=n_samples, method=method)
+                HandEyeCalibrator.save(res_obj, out_path)
+                state.log_success(f"[HAND-EYE] Saved hand-eye calibration matrix to {out_path.name}.")
+                self.write(json.dumps({"success": True, "filename": filename, "path": str(out_path)}))
+                return
+
+            if action == "apply":
+                filename = str(body.get("filename", "")).strip()
+                if not filename:
+                    filename = "hand_eye.npz"
+                if not filename.endswith(".npz"):
+                    filename += ".npz"
+
+                with state.lock:
+                    if "calibration" not in state.cfg:
+                        state.cfg["calibration"] = {}
+                    state.cfg["calibration"]["hand_eye_file"] = filename
+                    with open(state.cfg_path, "w", encoding="utf-8") as f:
+                        yaml.dump(state.cfg, f, default_flow_style=False, sort_keys=False)
+
+                    if state.handeye_calculated_T is not None:
+                        state.T_hand_eye = np.copy(state.handeye_calculated_T)
+
+                state.log_success(f"[HAND-EYE] Set active hand-eye matrix to {filename} in default.yaml and hot-reloaded active runtime.")
+                self.write(json.dumps({"success": True, "active_hand_eye_file": filename}))
+                return
+
+            self.set_status(400)
+            self.write(json.dumps({"error": f"Unknown action: {action}"}))
+        except Exception as e:
+            state.log_error(f"Hand-Eye Calib API error: {e}", exc=e, source="HandEyeCalibAPI")
             self.set_status(500)
             self.write(json.dumps({"error": str(e)}))
 
@@ -3645,8 +4500,10 @@ INDEX_HTML = """<!DOCTYPE html>
     <div class="nav-tabs">
       <button class="tab-btn active" onclick="switchTab('station')">Visual Grasping</button>
       <button class="tab-btn" onclick="switchTab('waypoints')">Waypoints Editor</button>
-      <button class="tab-btn" onclick="switchTab('config')">Robot & Camera Config</button>
       <button class="tab-btn" onclick="switchTab('teach')">Teach &amp; Record</button>
+      <button class="tab-btn" onclick="switchTab('camera-calib')">Camera Calibration</button>
+      <button class="tab-btn" onclick="switchTab('handeye-calib')">Hand-Eye Calibration</button>
+      <button class="tab-btn" onclick="switchTab('config')">Robot & Camera Config</button>
     </div>
 
     <div class="header-actions">
@@ -4315,6 +5172,337 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- TAB: CAMERA CALIBRATION (INTRINSICS) -->
+    <div id="tab-camera-calib" class="tab-content">
+      <div style="display: grid; grid-template-columns: 1.15fr 1fr; gap: 20px; align-items: start;">
+
+        <!-- LEFT BOARD: Checkerboard Live Stream & Capture -->
+        <div class="card" id="cam-calib-stream-card" style="margin-bottom: 0;">
+          <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+            <span>CHECKERBOARD DETECTION &amp; LIVE STREAM</span>
+            <span id="cam-calib-corners-badge" class="status-badge" style="background: rgba(148, 163, 184, 0.1); color: #94a3b8; border: 1px solid var(--card-border);">SEARCHING PATTERN</span>
+          </div>
+
+          <!-- Video Viewport -->
+          <div style="position: relative; border-radius: var(--radius-md); overflow: hidden; background: #000; border: 1px solid var(--card-border); margin-bottom: 14px;">
+            <img src="/video_feed" style="width: 100%; height: auto; display: block; aspect-ratio: 16/9; object-fit: contain;" alt="Camera Calibration Feed" />
+          </div>
+
+          <!-- Capture Actions Bar -->
+          <div style="display: flex; gap: 10px; align-items: center; margin-bottom: 14px;">
+            <button id="btn-cam-calib-capture" class="btn-main" style="flex: 2; background: var(--primary); color: #fff; font-weight: 700; padding: 10px 16px; border: none; font-size: 0.9rem;" onclick="captureCameraSample()">
+              Capture Sample (SPACE)
+            </button>
+            <button class="btn-main" style="flex: 1; background: var(--card-bg-elevated); color: var(--danger); border-color: rgba(255, 69, 58, 0.25); font-size: 0.82rem; padding: 10px;" onclick="clearCameraSamples()">
+              Clear All
+            </button>
+            <span id="cam-calib-count-badge" class="status-badge" style="background: rgba(10, 132, 255, 0.12); color: #60a5fa; border: 1px solid rgba(10, 132, 255, 0.28); font-size: 0.8rem; padding: 6px 12px;">
+              0 SAMPLES (MIN 3)
+            </span>
+          </div>
+
+          <!-- Guidance Box -->
+          <div style="background: rgba(56, 189, 248, 0.05); border: 1px solid rgba(56, 189, 248, 0.18); border-left: 3px solid var(--cyan); padding: 9px 12px; font-size: 0.76rem; color: #bae6fd; border-radius: var(--radius-sm); line-height: 1.45; margin-bottom: 14px;">
+            <strong>Calibration Tip</strong>: Hold the 9x6 checkerboard at various angles, distances, and tilt orientations across the field of view. Subpixel refinement runs automatically on each capture.
+          </div>
+
+          <!-- Collected Samples List -->
+          <div>
+            <div style="font-size: 0.74rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px;">
+              Captured Samples List
+            </div>
+            <div id="cam-calib-samples-container" style="max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;">
+              <div id="cam-calib-samples-empty" style="text-align: center; padding: 24px; color: var(--text-faint); font-size: 0.8rem; border: 1px dashed var(--card-border); border-radius: var(--radius-sm);">
+                No checkerboard samples collected yet. Point camera at board and click Capture.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT BOARD: Settings, Solver & Two-Step Activation -->
+        <div class="card" id="cam-calib-solver-card" style="margin-bottom: 0;">
+          <div class="card-title">OPTICAL INTRINSICS &amp; SOLVER</div>
+
+          <!-- Checkerboard Geometry Parameters -->
+          <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 12px; border-radius: var(--radius-sm); margin-bottom: 14px;">
+            <div style="font-size: 0.74rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 10px;">
+              Checkerboard Specifications
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;">
+              <div>
+                <label style="font-size: 0.72rem; color: var(--text-faint); display: block; margin-bottom: 4px;">Inner Columns</label>
+                <input type="number" id="cam-calib-cols" value="9" disabled style="width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--card-border); color: #94a3b8; padding: 6px 8px; border-radius: var(--radius-sm); font-family: var(--font-mono);">
+              </div>
+              <div>
+                <label style="font-size: 0.72rem; color: var(--text-faint); display: block; margin-bottom: 4px;">Inner Rows</label>
+                <input type="number" id="cam-calib-rows" value="6" disabled style="width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--card-border); color: #94a3b8; padding: 6px 8px; border-radius: var(--radius-sm); font-family: var(--font-mono);">
+              </div>
+              <div>
+                <label style="font-size: 0.72rem; color: var(--text-faint); display: block; margin-bottom: 4px;">Square Size (m)</label>
+                <input type="number" id="cam-calib-sq-size" value="0.023" step="0.001" disabled style="width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--card-border); color: #94a3b8; padding: 6px 8px; border-radius: var(--radius-sm); font-family: var(--font-mono);">
+              </div>
+            </div>
+            <div style="margin-top: 8px; font-size: 0.72rem; color: #86efac; display: flex; align-items: center; gap: 6px;">
+              <span style="display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #30d158;"></span>
+              Fixed Focus Invariant: Locked at focus=0 (autofocus disabled)
+            </div>
+          </div>
+
+          <!-- Calculation Trigger -->
+          <div style="margin-bottom: 14px;">
+            <button id="btn-cam-calib-calculate" class="btn-main" style="width: 100%; background: var(--cyan); color: #000; font-weight: 700; padding: 11px; border: none; font-size: 0.88rem;" onclick="calculateCameraIntrinsics()">
+              Calculate Camera Intrinsics
+            </button>
+          </div>
+
+          <!-- Results Section (Visible after calculation) -->
+          <div id="cam-calib-results-panel" style="display: none; background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 14px; border-radius: var(--radius-sm); margin-bottom: 14px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+              <span style="font-size: 0.76rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">Intrinsics Results</span>
+              <span id="cam-calib-rms-badge" class="status-badge" style="background: rgba(48, 209, 88, 0.15); color: #34d399; border: 1px solid #10b981; font-weight: 700;">RMS: -- px</span>
+            </div>
+
+            <!-- K Matrix Display -->
+            <div style="margin-bottom: 10px;">
+              <div style="font-size: 0.70rem; color: var(--text-faint); margin-bottom: 4px;">Camera Matrix (K):</div>
+              <div id="cam-calib-k-matrix" style="font-family: var(--font-mono); font-size: 0.74rem; color: var(--cyan); background: var(--bg); padding: 8px; border-radius: var(--radius-sm); border: 1px solid var(--card-border); line-height: 1.4; white-space: pre;"></div>
+            </div>
+
+            <!-- Parameters Grid -->
+            <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 10px; font-family: var(--font-mono); font-size: 0.72rem;">
+              <div style="background: var(--bg); padding: 6px; border-radius: var(--radius-sm); text-align: center; border: 1px solid var(--card-border);">
+                <div style="color: var(--text-faint); font-size: 0.65rem;">fx (px)</div>
+                <div id="cam-val-fx" style="color: #fff; font-weight: 600; margin-top: 2px;">--</div>
+              </div>
+              <div style="background: var(--bg); padding: 6px; border-radius: var(--radius-sm); text-align: center; border: 1px solid var(--card-border);">
+                <div style="color: var(--text-faint); font-size: 0.65rem;">fy (px)</div>
+                <div id="cam-val-fy" style="color: #fff; font-weight: 600; margin-top: 2px;">--</div>
+              </div>
+              <div style="background: var(--bg); padding: 6px; border-radius: var(--radius-sm); text-align: center; border: 1px solid var(--card-border);">
+                <div style="color: var(--text-faint); font-size: 0.65rem;">cx (px)</div>
+                <div id="cam-val-cx" style="color: #fff; font-weight: 600; margin-top: 2px;">--</div>
+              </div>
+              <div style="background: var(--bg); padding: 6px; border-radius: var(--radius-sm); text-align: center; border: 1px solid var(--card-border);">
+                <div style="color: var(--text-faint); font-size: 0.65rem;">cy (px)</div>
+                <div id="cam-val-cy" style="color: #fff; font-weight: 600; margin-top: 2px;">--</div>
+              </div>
+            </div>
+
+            <!-- Distortion D Display -->
+            <div>
+              <div style="font-size: 0.70rem; color: var(--text-faint); margin-bottom: 4px;">Distortion Coefficients (D):</div>
+              <div id="cam-calib-d-coeffs" style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-muted); background: var(--bg); padding: 6px 8px; border-radius: var(--radius-sm); border: 1px solid var(--card-border); word-break: break-all;"></div>
+            </div>
+          </div>
+
+          <!-- Two-Step Saving & Hot-Apply Controls -->
+          <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 12px; border-radius: var(--radius-sm);">
+            <div style="font-size: 0.74rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px;">
+              Artifact Persistence &amp; Hot-Apply
+            </div>
+            <div style="margin-bottom: 8px;">
+              <label style="font-size: 0.72rem; color: var(--text-faint); display: block; margin-bottom: 4px;">Output Filename</label>
+              <input type="text" id="cam-calib-filename" value="intrinsics_Nov08_Focus_0.npz" style="width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--card-border); color: #fff; padding: 7px 10px; border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.8rem;">
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr 1.3fr; gap: 8px;">
+              <button class="btn-main" style="background: var(--card-bg-elevated); color: #fff; border-color: rgba(255, 255, 255, 0.15); font-size: 0.82rem; padding: 9px;" onclick="saveCameraCalibToDisk()">
+                Save to .npz
+              </button>
+              <button class="btn-main" style="background: var(--primary); color: #fff; border: 1px solid rgba(255, 255, 255, 0.2); font-weight: 600; font-size: 0.82rem; padding: 9px;" onclick="applyCameraCalibToActive()">
+                Apply to Active System
+              </button>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- TAB: HAND-EYE CALIBRATION (EYE-IN-HAND EXTRINSICS) -->
+    <div id="tab-handeye-calib" class="tab-content">
+      <div style="display: flex; flex-direction: column; gap: 16px;">
+
+        <!-- Mode Selector Segmented Control -->
+        <div class="card" id="handeye-mode-selector" style="margin-bottom: 0; padding: 12px 18px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 16px;">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span style="font-size: 0.78rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">Collection Mode:</span>
+              <div style="display: inline-flex; background: var(--bg); padding: 3px; border-radius: var(--radius-sm); border: 1px solid var(--card-border);">
+                <button id="btn-handeye-mode-auto" class="tab-btn active" style="padding: 6px 14px; font-size: 0.8rem; font-weight: 600;" onclick="setHandEyeMode('auto')">
+                  Automated Preset Sweep (50 Poses)
+                </button>
+                <button id="btn-handeye-mode-manual" class="tab-btn" style="padding: 6px 14px; font-size: 0.8rem; font-weight: 600;" onclick="setHandEyeMode('manual')">
+                  Manual Hand-Guiding (Gravity Comp)
+                </button>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span id="handeye-marker-badge" class="status-badge" style="background: rgba(148, 163, 184, 0.1); color: #94a3b8; border: 1px solid var(--card-border);">ARUCO SEARCHING</span>
+              <span id="handeye-samples-count-badge" class="status-badge" style="background: rgba(10, 132, 255, 0.12); color: #60a5fa; border: 1px solid rgba(10, 132, 255, 0.28);">0 SAMPLES (MIN 5)</span>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1.15fr 1fr; gap: 20px; align-items: start;">
+
+          <!-- LEFT BOARD: Camera Stream & Marker Tracking -->
+          <div class="card" id="handeye-stream-card" style="margin-bottom: 0;">
+            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+              <span>ARUCO 36H11 DETECTION &amp; 3D AXES</span>
+              <span style="font-size: 0.74rem; font-family: var(--font-mono); color: var(--cyan);">AprilTag 36h11 (ID 0, 100mm)</span>
+            </div>
+
+            <!-- Video Viewport -->
+            <div style="position: relative; border-radius: var(--radius-md); overflow: hidden; background: #000; border: 1px solid var(--card-border); margin-bottom: 14px;">
+              <img src="/video_feed" style="width: 100%; height: auto; display: block; aspect-ratio: 16/9; object-fit: contain;" alt="Hand-Eye Calibration Feed" />
+            </div>
+
+            <!-- Marker 6D Telemetry Box -->
+            <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 10px 14px; border-radius: var(--radius-sm); margin-bottom: 14px; font-family: var(--font-mono); font-size: 0.74rem;">
+              <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
+                <span style="color: var(--text-faint);">Marker Camera Pose:</span>
+                <span id="handeye-marker-dist" style="color: var(--success); font-weight: 600;">Dist: -- m</span>
+              </div>
+              <div style="display: flex; justify-content: space-between; color: var(--text-muted);">
+                <span id="handeye-marker-trans">Translation: X=-- Y=-- Z=-- m</span>
+                <span id="handeye-marker-rpy">RPY: [--°, --°, --°]</span>
+              </div>
+            </div>
+
+            <!-- Collected Samples Table -->
+            <div>
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                <span style="font-size: 0.74rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">Captured Pose Pairs (FK &bull; ArUco)</span>
+                <button class="btn-sm" style="background: var(--card-bg-elevated); color: var(--danger); border: 1px solid rgba(255, 69, 58, 0.25); font-size: 0.72rem; padding: 3px 8px;" onclick="clearHandEyeSamples()">Clear Samples</button>
+              </div>
+              <div id="handeye-samples-container" style="max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;">
+                <div id="handeye-samples-empty" style="text-align: center; padding: 20px; color: var(--text-faint); font-size: 0.8rem; border: 1px dashed var(--card-border); border-radius: var(--radius-sm);">
+                  No hand-eye sample pairs recorded. Start auto sweep or capture manually.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT BOARD: Mode Controller & Hand-Eye Solver -->
+          <div class="card" id="handeye-solver-card" style="margin-bottom: 0;">
+
+            <!-- AUTOMATED SWEEP CONTROLS (Shown when Auto mode selected) -->
+            <div id="handeye-panel-auto" style="display: block; margin-bottom: 16px;">
+              <div class="card-title">AUTOMATED PRESET SWEEP CONTROLLER</div>
+              
+              <!-- Progress Bar -->
+              <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 12px; border-radius: var(--radius-sm); margin-bottom: 12px;">
+                <div style="display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 0.76rem;">
+                  <span id="handeye-auto-status-text" style="color: var(--text-muted); font-weight: 600;">Sweep Inactive</span>
+                  <span id="handeye-auto-progress-text" style="font-family: var(--font-mono); color: var(--cyan); font-weight: 600;">Pose 0 / 50</span>
+                </div>
+                <div style="width: 100%; height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; border: 1px solid var(--card-border);">
+                  <div id="handeye-auto-progress-bar" style="width: 0%; height: 100%; background: var(--primary); transition: width 0.3s ease;"></div>
+                </div>
+              </div>
+
+              <!-- Action Controls Bar -->
+              <div id="handeye-auto-controls" style="display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 8px;">
+                <button id="btn-handeye-auto-start" class="btn-main" style="background: var(--primary); color: #fff; font-weight: 700; padding: 10px; border: none; font-size: 0.85rem;" onclick="startHandEyeAuto()">
+                  Start Auto Sweep
+                </button>
+                <button id="btn-handeye-auto-pause" class="btn-main" style="background: var(--card-bg-elevated); color: var(--warning); border-color: rgba(255, 159, 10, 0.3); font-size: 0.85rem; padding: 10px;" onclick="toggleHandEyeAutoPause()" disabled>
+                  Pause
+                </button>
+                <button id="btn-handeye-auto-stop" class="btn-main" style="background: var(--card-bg-elevated); color: var(--danger); border-color: rgba(255, 69, 58, 0.3); font-size: 0.85rem; padding: 10px;" onclick="stopHandEyeAuto()" disabled>
+                  Stop &amp; Home
+                </button>
+              </div>
+            </div>
+
+            <!-- MANUAL HAND-GUIDING CONTROLS (Shown when Manual mode selected) -->
+            <div id="handeye-panel-manual" style="display: none; margin-bottom: 16px;">
+              <div class="card-title">MANUAL HAND-GUIDANCE (GRAVITY COMP)</div>
+              
+              <!-- Gravity Comp Master Button -->
+              <div style="display: flex; gap: 10px; align-items: center; margin-bottom: 12px;">
+                <button id="btn-handeye-manual-toggle" class="btn-main" style="flex: 1; background: var(--warning); color: #000; font-weight: 700; padding: 10px 14px; border: none; font-size: 0.88rem;" onclick="toggleHandEyeManualGravity()">
+                  Start Gravity Compensation
+                </button>
+                <button id="btn-handeye-manual-capture" class="btn-main" style="flex: 1; background: var(--primary); color: #fff; font-weight: 700; padding: 10px 14px; border: none; font-size: 0.88rem;" onclick="captureHandEyeManualSample()">
+                  Capture Pose (SPACE)
+                </button>
+              </div>
+
+              <!-- Live FK Telemetry HUD -->
+              <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 10px 14px; border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.74rem;">
+                <div style="color: var(--text-faint); margin-bottom: 4px; font-weight: 600;">Live TCP Pose (Base Frame):</div>
+                <div style="display: flex; justify-content: space-between; color: var(--cyan); margin-bottom: 3px;">
+                  <span id="handeye-live-pos">X: +0.350m  Y: +0.000m  Z: +0.280m</span>
+                  <span id="handeye-live-rpy">RPY: [0.0°, 34.4°, 0.0°]</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- SOLVER CONFIGURATION & RESULTS CARD (Common) -->
+            <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 14px; border-radius: var(--radius-sm); margin-bottom: 14px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                <span style="font-size: 0.76rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">Hand-Eye Solver</span>
+                <div style="display: flex; align-items: center; gap: 6px;">
+                  <label style="font-size: 0.72rem; color: var(--text-faint);">Method:</label>
+                  <select id="handeye-solver-method" style="background: var(--bg); border: 1px solid var(--card-border); color: #fff; padding: 4px 8px; border-radius: var(--radius-sm); font-size: 0.75rem; font-family: var(--font-mono);">
+                    <option value="TSAI" selected>TSAI (Standard)</option>
+                    <option value="PARK">PARK</option>
+                    <option value="HORAUD">HORAUD</option>
+                    <option value="ANDREFF">ANDREFF</option>
+                    <option value="DANIILIDIS">DANIILIDIS</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- Solve Button -->
+              <button id="btn-handeye-calculate" class="btn-main" style="width: 100%; background: var(--cyan); color: #000; font-weight: 700; padding: 10px; border: none; font-size: 0.86rem; margin-bottom: 12px;" onclick="calculateHandEyeTransformation()">
+                Calculate Hand-Eye Transformation
+              </button>
+
+              <!-- Results Box (Visible after calculation) -->
+              <div id="handeye-results-panel" style="display: none; background: var(--bg); border: 1px solid var(--card-border); padding: 12px; border-radius: var(--radius-sm);">
+                <div style="font-size: 0.72rem; color: var(--text-faint); margin-bottom: 4px;">4x4 Transformation Matrix (T_cam2gripper):</div>
+                <div id="handeye-t-matrix" style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--cyan); line-height: 1.35; white-space: pre; margin-bottom: 8px;"></div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-family: var(--font-mono); font-size: 0.72rem;">
+                  <div style="background: var(--surface-inset); padding: 6px 8px; border-radius: var(--radius-sm); border: 1px solid var(--card-border-subtle);">
+                    <div style="color: var(--text-faint); font-size: 0.65rem;">Translation (m)</div>
+                    <div id="handeye-res-trans" style="color: #fff; font-weight: 600; margin-top: 2px;">--</div>
+                  </div>
+                  <div style="background: var(--surface-inset); padding: 6px 8px; border-radius: var(--radius-sm); border: 1px solid var(--card-border-subtle);">
+                    <div style="color: var(--text-faint); font-size: 0.65rem;">Euler Rotation (RPY)</div>
+                    <div id="handeye-res-rpy" style="color: #fff; font-weight: 600; margin-top: 2px;">--</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Two-Step Saving & Hot-Apply Controls -->
+            <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); padding: 12px; border-radius: var(--radius-sm);">
+              <div style="font-size: 0.74rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px;">
+                Artifact Persistence &amp; Hot-Apply
+              </div>
+              <div style="margin-bottom: 8px;">
+                <label style="font-size: 0.72rem; color: var(--text-faint); display: block; margin-bottom: 4px;">Output Filename</label>
+                <input type="text" id="handeye-filename" value="hand_eye.npz" style="width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--card-border); color: #fff; padding: 7px 10px; border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.8rem;">
+              </div>
+              <div style="display: grid; grid-template-columns: 1fr 1.3fr; gap: 8px;">
+                <button class="btn-main" style="background: var(--card-bg-elevated); color: #fff; border-color: rgba(255, 255, 255, 0.15); font-size: 0.82rem; padding: 9px;" onclick="saveHandEyeToDisk()">
+                  Save to .npz
+                </button>
+                <button class="btn-main" style="background: var(--primary); color: #fff; border: 1px solid rgba(255, 255, 255, 0.2); font-weight: 600; font-size: 0.82rem; padding: 9px;" onclick="applyHandEyeToActive()">
+                  Apply to Active System
+                </button>
+              </div>
+            </div>
+
+          </div>
+
+        </div>
+
+      </div>
+    </div>
+
     <!-- INTERACTIVE SPOTLIGHT PRODUCT TOUR OVERLAY -->
     <div id="tour-overlay" class="tour-overlay" style="display: none;" onclick="closeProductTour()">
       <div id="tour-spotlight-box" class="tour-spotlight-box"></div>
@@ -4359,29 +5547,30 @@ INDEX_HTML = """<!DOCTYPE html>
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
       try { sessionStorage.setItem('active_tab', tabId); } catch(e) {}
       currentTab = tabId;
-      if (tabId === 'station') {
-        const btn = document.querySelector('.nav-tabs .tab-btn:nth-child(1)');
-        if (btn) btn.classList.add('active');
-        const tab = document.getElementById('tab-station');
-        if (tab) tab.classList.add('active');
-      } else if (tabId === 'waypoints') {
-        const btn = document.querySelector('.nav-tabs .tab-btn:nth-child(2)');
-        if (btn) btn.classList.add('active');
-        const tab = document.getElementById('tab-waypoints');
-        if (tab) tab.classList.add('active');
+
+      const activeBtn = document.querySelector(`.nav-tabs .tab-btn[onclick*="'${tabId}'"]`);
+      if (activeBtn) activeBtn.classList.add('active');
+
+      const activeTabContent = document.getElementById(`tab-${tabId}`);
+      if (activeTabContent) activeTabContent.classList.add('active');
+
+      // Notify backend to switch live stream overlay mode
+      fetch('/api/calib/overlay', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ tab: tabId })
+      }).catch(() => {});
+
+      if (tabId === 'waypoints') {
         loadWaypoints();
       } else if (tabId === 'config') {
-        const btn = document.querySelector('.nav-tabs .tab-btn:nth-child(3)');
-        if (btn) btn.classList.add('active');
-        const tab = document.getElementById('tab-config');
-        if (tab) tab.classList.add('active');
         loadConfiguration();
       } else if (tabId === 'teach') {
-        const btn = document.querySelector('.nav-tabs .tab-btn:nth-child(4)');
-        if (btn) btn.classList.add('active');
-        const tab = document.getElementById('tab-teach');
-        if (tab) tab.classList.add('active');
         fetchTeachPose();
+      } else if (tabId === 'camera-calib') {
+        fetchCameraCalibStatus();
+      } else if (tabId === 'handeye-calib') {
+        fetchHandEyeCalibStatus();
       }
     }
 
@@ -4505,6 +5694,50 @@ INDEX_HTML = """<!DOCTYPE html>
           target: '#teach-staged-count',
           title: 'Export Staged Points',
           desc: 'Export staged points to Approach waypoints, Retreat waypoints, or Ready Pose.'
+        }
+      ],
+      'camera-calib': [
+        {
+          target: '#cam-calib-stream-card',
+          title: 'Checkerboard Detection Feed',
+          desc: 'Displays the live camera stream with real-time checkerboard corner detection grid (6x9 inner corners).'
+        },
+        {
+          target: '#btn-cam-calib-capture',
+          title: 'Capture Calibration Sample',
+          desc: 'Press SPACE or click Capture Sample when corners turn green. Move the checkerboard across diverse orientations.'
+        },
+        {
+          target: '#btn-cam-calib-calculate',
+          title: 'Solve Intrinsics',
+          desc: 'After collecting 10+ samples, click Calculate to compute camera matrix K, distortion coefficients D, and RMS error.'
+        },
+        {
+          target: '#cam-calib-filename',
+          title: 'Save & Apply',
+          desc: 'Save the calibration artifact to .npz and click Apply to update default.yaml and reload live optics.'
+        }
+      ],
+      'handeye-calib': [
+        {
+          target: '#handeye-mode-selector',
+          title: 'Hand-Eye Mode Selector',
+          desc: 'Choose between Automated Preset Sweep (50 robot poses) or Manual Hand-Guiding with zero-torque gravity compensation.'
+        },
+        {
+          target: '#handeye-stream-card',
+          title: 'ArUco 3D Detection',
+          desc: 'Detects the AprilTag 36h11 target and overlays live 3D coordinate frame axes and distance metrics.'
+        },
+        {
+          target: '#handeye-solver-card',
+          title: 'Sweep & Solve Controls',
+          desc: 'Start automated trajectory execution or capture manual pose pairs. Select the algorithm (TSAI, PARK, HORAUD) to solve T_cam2gripper.'
+        },
+        {
+          target: '#handeye-filename',
+          title: 'Persistence & Hot Reload',
+          desc: 'Save the calibration result to hand_eye.npz and apply it immediately to the active robot perception pipeline.'
         }
       ]
     };
@@ -6242,12 +7475,705 @@ INDEX_HTML = """<!DOCTYPE html>
       }
     }
 
+    // ==========================================
+    // Camera Calibration (Intrinsics)
+    // ==========================================
+    let cameraCalibSamplesCount = 0;
+
+    async function fetchCameraCalibStatus() {
+      try {
+        const res = await fetch('/api/calib/camera');
+        if (!res.ok) return;
+        const data = await res.json();
+        
+        // Update corners detection badge
+        const cornersBadge = document.getElementById('cam-calib-corners-badge');
+        if (cornersBadge) {
+          if (data.corners_found) {
+            cornersBadge.textContent = 'CORNERS DETECTED';
+            cornersBadge.style.background = 'rgba(48, 209, 88, 0.15)';
+            cornersBadge.style.color = '#34d399';
+            cornersBadge.style.borderColor = '#10b981';
+          } else {
+            cornersBadge.textContent = 'SEARCHING PATTERN';
+            cornersBadge.style.background = 'rgba(148, 163, 184, 0.1)';
+            cornersBadge.style.color = '#94a3b8';
+            cornersBadge.style.borderColor = 'var(--card-border)';
+          }
+        }
+
+        // Update count badge
+        cameraCalibSamplesCount = data.num_samples || 0;
+        const countBadge = document.getElementById('cam-calib-count-badge');
+        if (countBadge) {
+          countBadge.textContent = `${cameraCalibSamplesCount} SAMPLES (MIN 3)`;
+          if (cameraCalibSamplesCount >= 3) {
+            countBadge.style.background = 'rgba(48, 209, 88, 0.12)';
+            countBadge.style.color = '#34d399';
+            countBadge.style.borderColor = 'rgba(48, 209, 88, 0.3)';
+          } else {
+            countBadge.style.background = 'rgba(10, 132, 255, 0.12)';
+            countBadge.style.color = '#60a5fa';
+            countBadge.style.borderColor = 'rgba(10, 132, 255, 0.28)';
+          }
+        }
+
+        // Render samples list
+        const container = document.getElementById('cam-calib-samples-container');
+        const emptyMsg = document.getElementById('cam-calib-samples-empty');
+        if (container) {
+          if (!data.samples || data.samples.length === 0) {
+            if (emptyMsg) emptyMsg.style.display = 'block';
+            container.innerHTML = '';
+            if (emptyMsg) container.appendChild(emptyMsg);
+          } else {
+            if (emptyMsg) emptyMsg.style.display = 'none';
+            let html = '';
+            data.samples.forEach((s, idx) => {
+              html += `
+                <div style="display: flex; justify-content: space-between; align-items: center; background: var(--bg); border: 1px solid var(--card-border); padding: 6px 10px; border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.74rem;">
+                  <span style="color: var(--cyan); font-weight: 600;">#${s.id}</span>
+                  <span style="color: var(--text-muted);">${s.num_corners} corners</span>
+                  <span style="color: var(--text-faint);">${s.time}</span>
+                  <button class="btn-sm" style="background: transparent; color: var(--danger); border: none; cursor: pointer; padding: 2px 6px; font-weight: 700;" onclick="deleteCameraSample(${idx})">X</button>
+                </div>
+              `;
+            });
+            container.innerHTML = html;
+          }
+        }
+
+        // Render calculation results if available
+        const resultsPanel = document.getElementById('cam-calib-results-panel');
+        if (data.calculated && data.K && resultsPanel) {
+          resultsPanel.style.display = 'block';
+          const rmsBadge = document.getElementById('cam-calib-rms-badge');
+          if (rmsBadge) rmsBadge.textContent = `RMS: ${data.rms} px`;
+
+          const kMat = document.getElementById('cam-calib-k-matrix');
+          if (kMat) {
+            kMat.textContent = data.K.map(row => row.map(v => v.toFixed(2).padStart(8)).join('  ')).join(String.fromCharCode(10));
+          }
+
+          const fx = document.getElementById('cam-val-fx');
+          const fy = document.getElementById('cam-val-fy');
+          const cx = document.getElementById('cam-val-cx');
+          const cy = document.getElementById('cam-val-cy');
+          if (fx) fx.textContent = data.K[0][0].toFixed(1);
+          if (fy) fy.textContent = data.K[1][1].toFixed(1);
+          if (cx) cx.textContent = data.K[0][2].toFixed(1);
+          if (cy) cy.textContent = data.K[1][2].toFixed(1);
+
+          const dCoeffs = document.getElementById('cam-calib-d-coeffs');
+          if (dCoeffs && data.D) {
+            dCoeffs.textContent = '[' + data.D[0].map(v => v.toFixed(5)).join(', ') + ']';
+          }
+        }
+      } catch (err) {
+        console.error('fetchCameraCalibStatus error:', err);
+      }
+    }
+
+    async function captureCameraSample() {
+      try {
+        const btn = document.getElementById('btn-cam-calib-capture');
+        if (btn) btn.disabled = true;
+        const res = await fetch('/api/calib/camera', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'capture' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(data.message || `Sample #${data.count} captured!`);
+          fetchCameraCalibStatus();
+        } else {
+          showToast(data.error || 'Failed to capture sample');
+        }
+      } catch (err) {
+        showToast('Error capturing camera sample');
+      } finally {
+        const btn = document.getElementById('btn-cam-calib-capture');
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function deleteCameraSample(index) {
+      try {
+        const res = await fetch('/api/calib/camera', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'delete_sample', index: index })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Sample deleted. Remaining: ${data.count}`);
+          fetchCameraCalibStatus();
+        }
+      } catch (err) {
+        showToast('Error deleting sample');
+      }
+    }
+
+    async function clearCameraSamples() {
+      if (!confirm('Clear all captured camera calibration samples?')) return;
+      try {
+        const res = await fetch('/api/calib/camera', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'clear' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast('Cleared all camera samples');
+          const panel = document.getElementById('cam-calib-results-panel');
+          if (panel) panel.style.display = 'none';
+          fetchCameraCalibStatus();
+        }
+      } catch (err) {
+        showToast('Error clearing samples');
+      }
+    }
+
+    async function calculateCameraIntrinsics() {
+      try {
+        const btn = document.getElementById('btn-cam-calib-calculate');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Calculating Intrinsics...';
+        }
+        const res = await fetch('/api/calib/camera', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'calculate' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Intrinsics solved! RMS error: ${data.rms} px`);
+          fetchCameraCalibStatus();
+        } else {
+          showToast(data.error || 'Calibration calculation failed');
+        }
+      } catch (err) {
+        showToast('Error calculating intrinsics');
+      } finally {
+        const btn = document.getElementById('btn-cam-calib-calculate');
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Calculate Camera Intrinsics';
+        }
+      }
+    }
+
+    async function saveCameraCalibToDisk() {
+      const filename = (document.getElementById('cam-calib-filename')?.value || 'intrinsics_Nov08_Focus_0.npz').trim();
+      try {
+        const res = await fetch('/api/calib/camera', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'save', filename: filename })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Calibration saved to ${data.filename}!`);
+        } else {
+          showToast(data.error || 'Failed to save calibration file');
+        }
+      } catch (err) {
+        showToast('Error saving calibration');
+      }
+    }
+
+    async function applyCameraCalibToActive() {
+      const filename = (document.getElementById('cam-calib-filename')?.value || 'intrinsics_Nov08_Focus_0.npz').trim();
+      try {
+        const res = await fetch('/api/calib/camera', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'apply', filename: filename })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Applied ${data.active_intrinsics_file} to active configuration!`);
+          loadConfiguration();
+        } else {
+          showToast(data.error || 'Failed to apply calibration');
+        }
+      } catch (err) {
+        showToast('Error applying calibration');
+      }
+    }
+
+    // ==========================================
+    // Hand-Eye Calibration (Extrinsics)
+    // ==========================================
+    let currentHandEyeMode = 'auto';
+    let handEyeSamplesCount = 0;
+
+    async function setHandEyeMode(mode) {
+      currentHandEyeMode = mode;
+      const btnAuto = document.getElementById('btn-handeye-mode-auto');
+      const btnManual = document.getElementById('btn-handeye-mode-manual');
+      const panelAuto = document.getElementById('handeye-panel-auto');
+      const panelManual = document.getElementById('handeye-panel-manual');
+
+      if (mode === 'manual') {
+        if (btnAuto) btnAuto.classList.remove('active');
+        if (btnManual) btnManual.classList.add('active');
+        if (panelAuto) panelAuto.style.display = 'none';
+        if (panelManual) panelManual.style.display = 'block';
+      } else {
+        if (btnManual) btnManual.classList.remove('active');
+        if (btnAuto) btnAuto.classList.add('active');
+        if (panelManual) panelManual.style.display = 'none';
+        if (panelAuto) panelAuto.style.display = 'block';
+      }
+
+      fetch('/api/calib/handeye', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ action: 'set_mode', mode: mode })
+      }).catch(() => {});
+    }
+
+    async function fetchHandEyeCalibStatus() {
+      try {
+        const res = await fetch('/api/calib/handeye');
+        if (!res.ok) return;
+        const data = await res.json();
+
+        // Sync mode if changed on backend
+        if (data.mode && data.mode !== currentHandEyeMode) {
+          currentHandEyeMode = data.mode;
+          const btnAuto = document.getElementById('btn-handeye-mode-auto');
+          const btnManual = document.getElementById('btn-handeye-mode-manual');
+          const panelAuto = document.getElementById('handeye-panel-auto');
+          const panelManual = document.getElementById('handeye-panel-manual');
+          if (data.mode === 'manual') {
+            if (btnAuto) btnAuto.classList.remove('active');
+            if (btnManual) btnManual.classList.add('active');
+            if (panelAuto) panelAuto.style.display = 'none';
+            if (panelManual) panelManual.style.display = 'block';
+          } else {
+            if (btnManual) btnManual.classList.remove('active');
+            if (btnAuto) btnAuto.classList.add('active');
+            if (panelManual) panelManual.style.display = 'none';
+            if (panelAuto) panelAuto.style.display = 'block';
+          }
+        }
+
+        // Marker badge & Telemetry
+        const markerBadge = document.getElementById('handeye-marker-badge');
+        const markerDist = document.getElementById('handeye-marker-dist');
+        const markerTrans = document.getElementById('handeye-marker-trans');
+        const markerRpy = document.getElementById('handeye-marker-rpy');
+
+        if (markerBadge) {
+          if (data.marker_detected) {
+            markerBadge.textContent = 'ARUCO DETECTED';
+            markerBadge.style.background = 'rgba(48, 209, 88, 0.15)';
+            markerBadge.style.color = '#34d399';
+            markerBadge.style.borderColor = '#10b981';
+          } else {
+            markerBadge.textContent = 'ARUCO SEARCHING';
+            markerBadge.style.background = 'rgba(148, 163, 184, 0.1)';
+            markerBadge.style.color = '#94a3b8';
+            markerBadge.style.borderColor = 'var(--card-border)';
+          }
+        }
+
+        if (data.marker_tvec && markerTrans) {
+          const t = data.marker_tvec;
+          const dist = Math.sqrt(t[0]*t[0] + t[1]*t[1] + t[2]*t[2]);
+          if (markerDist) markerDist.textContent = `Dist: ${dist.toFixed(3)} m`;
+          markerTrans.textContent = `Translation: X=${t[0].toFixed(3)} Y=${t[1].toFixed(3)} Z=${t[2].toFixed(3)} m`;
+        } else if (markerTrans) {
+          if (markerDist) markerDist.textContent = 'Dist: -- m';
+          markerTrans.textContent = 'Translation: X=-- Y=-- Z=-- m';
+        }
+
+        if (data.marker_rpy && markerRpy) {
+          const r = data.marker_rpy;
+          markerRpy.textContent = `RPY: [${r[0].toFixed(1)}°, ${r[1].toFixed(1)}°, ${r[2].toFixed(1)}°]`;
+        } else if (markerRpy) {
+          markerRpy.textContent = 'RPY: [--°, --°, --°]';
+        }
+
+        // Samples counter
+        handEyeSamplesCount = data.num_samples || 0;
+        const samplesBadge = document.getElementById('handeye-samples-count-badge');
+        if (samplesBadge) {
+          samplesBadge.textContent = `${handEyeSamplesCount} SAMPLES (MIN 5)`;
+          if (handEyeSamplesCount >= 5) {
+            samplesBadge.style.background = 'rgba(48, 209, 88, 0.12)';
+            samplesBadge.style.color = '#34d399';
+            samplesBadge.style.borderColor = 'rgba(48, 209, 88, 0.3)';
+          } else {
+            samplesBadge.style.background = 'rgba(10, 132, 255, 0.12)';
+            samplesBadge.style.color = '#60a5fa';
+            samplesBadge.style.borderColor = 'rgba(10, 132, 255, 0.28)';
+          }
+        }
+
+        // Samples List
+        const container = document.getElementById('handeye-samples-container');
+        const emptyMsg = document.getElementById('handeye-samples-empty');
+        if (container) {
+          if (!data.samples || data.samples.length === 0) {
+            if (emptyMsg) emptyMsg.style.display = 'block';
+            container.innerHTML = '';
+            if (emptyMsg) container.appendChild(emptyMsg);
+          } else {
+            if (emptyMsg) emptyMsg.style.display = 'none';
+            let html = '';
+            data.samples.forEach((s, idx) => {
+              const cp = s.cartesian_pose || {};
+              const posStr = (cp.x !== undefined) ? `X:${cp.x?.toFixed(2)} Y:${cp.y?.toFixed(2)} Z:${cp.z?.toFixed(2)}` : 'Pose recorded';
+              html += `
+                <div style="display: flex; justify-content: space-between; align-items: center; background: var(--bg); border: 1px solid var(--card-border); padding: 6px 10px; border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.74rem;">
+                  <span style="color: var(--cyan); font-weight: 600;">#${s.id}</span>
+                  <span style="color: var(--text-muted);">${posStr}</span>
+                  <span style="color: var(--text-faint);">${s.time}</span>
+                  <button class="btn-sm" style="background: transparent; color: var(--danger); border: none; cursor: pointer; padding: 2px 6px; font-weight: 700;" onclick="deleteHandEyeSample(${idx})">X</button>
+                </div>
+              `;
+            });
+            container.innerHTML = html;
+          }
+        }
+
+        // Auto Sweep HUD
+        const autoStatus = document.getElementById('handeye-auto-status-text');
+        const autoProgText = document.getElementById('handeye-auto-progress-text');
+        const autoBar = document.getElementById('handeye-auto-progress-bar');
+        const btnAutoStart = document.getElementById('btn-handeye-auto-start');
+        const btnAutoPause = document.getElementById('btn-handeye-auto-pause');
+        const btnAutoStop = document.getElementById('btn-handeye-auto-stop');
+
+        const curPose = data.auto_current_pose || 0;
+        const totalPoses = data.auto_total_poses || 50;
+        const pct = Math.min(100, Math.round((curPose / totalPoses) * 100));
+
+        if (autoProgText) autoProgText.textContent = `Pose ${curPose} / ${totalPoses}`;
+        if (autoBar) autoBar.style.width = `${pct}%`;
+
+        if (data.auto_running) {
+          if (btnAutoStart) btnAutoStart.disabled = true;
+          if (btnAutoPause) {
+            btnAutoPause.disabled = false;
+            btnAutoPause.textContent = data.auto_paused ? 'Resume' : 'Pause';
+            btnAutoPause.style.color = data.auto_paused ? 'var(--success)' : 'var(--warning)';
+          }
+          if (btnAutoStop) btnAutoStop.disabled = false;
+          if (autoStatus) {
+            autoStatus.textContent = data.auto_paused ? 'Sweep Paused' : 'Executing Trajectory Sweep...';
+            autoStatus.style.color = data.auto_paused ? 'var(--warning)' : 'var(--cyan)';
+          }
+        } else {
+          if (btnAutoStart) btnAutoStart.disabled = false;
+          if (btnAutoPause) {
+            btnAutoPause.disabled = true;
+            btnAutoPause.textContent = 'Pause';
+            btnAutoPause.style.color = 'var(--warning)';
+          }
+          if (btnAutoStop) btnAutoStop.disabled = true;
+          if (autoStatus) {
+            autoStatus.textContent = 'Sweep Inactive';
+            autoStatus.style.color = 'var(--text-muted)';
+          }
+        }
+
+        // Manual Gravity Comp HUD
+        const btnManualToggle = document.getElementById('btn-handeye-manual-toggle');
+        if (btnManualToggle) {
+          if (data.manual_running) {
+            btnManualToggle.textContent = 'Stop Gravity Compensation';
+            btnManualToggle.style.background = 'var(--danger)';
+            btnManualToggle.style.color = '#fff';
+          } else {
+            btnManualToggle.textContent = 'Start Gravity Compensation';
+            btnManualToggle.style.background = 'var(--warning)';
+            btnManualToggle.style.color = '#000';
+          }
+        }
+
+        // Live Pose update in manual panel
+        if (data.manual_running || currentHandEyeMode === 'manual') {
+          fetch('/api/teach/live_pose').then(r => r.json()).then(teachData => {
+            if (teachData && teachData.cartesian) {
+              const cp = teachData.cartesian;
+              const posEl = document.getElementById('handeye-live-pos');
+              const rpyEl = document.getElementById('handeye-live-rpy');
+              if (posEl) posEl.textContent = `X: ${cp.x >= 0 ? '+' : ''}${cp.x.toFixed(3)}m  Y: ${cp.y >= 0 ? '+' : ''}${cp.y.toFixed(3)}m  Z: ${cp.z >= 0 ? '+' : ''}${cp.z.toFixed(3)}m`;
+              if (rpyEl) {
+                const rDeg = (cp.roll * 180 / Math.PI).toFixed(1);
+                const pDeg = (cp.pitch * 180 / Math.PI).toFixed(1);
+                const yDeg = (cp.yaw * 180 / Math.PI).toFixed(1);
+                rpyEl.textContent = `RPY: [${rDeg}°, ${pDeg}°, ${yDeg}°]`;
+              }
+            }
+          }).catch(() => {});
+        }
+
+        // Render Calculation Results if present
+        const resultsPanel = document.getElementById('handeye-results-panel');
+        if (data.calculated && data.T && resultsPanel) {
+          resultsPanel.style.display = 'block';
+          const tMat = document.getElementById('handeye-t-matrix');
+          if (tMat) {
+            tMat.textContent = data.T.map(row => row.map(v => v.toFixed(4).padStart(9)).join(' ')).join(String.fromCharCode(10));
+          }
+          const resTrans = document.getElementById('handeye-res-trans');
+          if (resTrans && data.translation) {
+            resTrans.textContent = `X: ${data.translation[0]}  Y: ${data.translation[1]}  Z: ${data.translation[2]}`;
+          }
+          const resRpy = document.getElementById('handeye-res-rpy');
+          if (resRpy && data.rpy_deg) {
+            resRpy.textContent = `[${data.rpy_deg[0]}°, ${data.rpy_deg[1]}°, ${data.rpy_deg[2]}°]`;
+          }
+        }
+      } catch (err) {
+        console.error('fetchHandEyeCalibStatus error:', err);
+      }
+    }
+
+    async function startHandEyeAuto() {
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'start_auto' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast('Started automated 50-pose sweep!');
+          fetchHandEyeCalibStatus();
+        } else {
+          showToast(data.error || 'Failed to start automated sweep');
+        }
+      } catch (err) {
+        showToast('Error starting automated sweep');
+      }
+    }
+
+    async function toggleHandEyeAutoPause() {
+      const btn = document.getElementById('btn-handeye-auto-pause');
+      const isPaused = btn?.textContent?.trim() === 'Resume';
+      const action = isPaused ? 'resume_auto' : 'pause_auto';
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: action })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(data.paused ? 'Sweep paused' : 'Sweep resumed');
+          fetchHandEyeCalibStatus();
+        }
+      } catch (err) {
+        showToast('Error toggling sweep pause');
+      }
+    }
+
+    async function stopHandEyeAuto() {
+      if (!confirm('Stop automated sweep and return arm to safe home?')) return;
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'stop_auto' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast('Stopping sweep and returning home...');
+          fetchHandEyeCalibStatus();
+        }
+      } catch (err) {
+        showToast('Error stopping sweep');
+      }
+    }
+
+    async function toggleHandEyeManualGravity() {
+      const btn = document.getElementById('btn-handeye-manual-toggle');
+      const isRunning = btn?.textContent?.includes('Stop');
+      const action = isRunning ? 'stop_manual' : 'start_manual';
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: action })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(isRunning ? 'Stopping gravity comp & homing arm...' : 'Gravity comp engaged. Hand-guide arm to AprilTag.');
+          fetchHandEyeCalibStatus();
+        } else {
+          showToast(data.error || 'Failed to toggle gravity compensation');
+        }
+      } catch (err) {
+        showToast('Error toggling gravity compensation');
+      }
+    }
+
+    async function captureHandEyeManualSample() {
+      try {
+        const btn = document.getElementById('btn-handeye-manual-capture');
+        if (btn) btn.disabled = true;
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'capture_manual_sample' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Hand-Eye sample #${data.count} captured!`);
+          fetchHandEyeCalibStatus();
+        } else {
+          showToast(data.error || 'Failed to capture hand-eye sample');
+        }
+      } catch (err) {
+        showToast('Error capturing hand-eye sample');
+      } finally {
+        const btn = document.getElementById('btn-handeye-manual-capture');
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function deleteHandEyeSample(index) {
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'delete_sample', index: index })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Hand-Eye sample deleted. Remaining: ${data.count}`);
+          fetchHandEyeCalibStatus();
+        }
+      } catch (err) {
+        showToast('Error deleting sample');
+      }
+    }
+
+    async function clearHandEyeSamples() {
+      if (!confirm('Clear all captured hand-eye samples?')) return;
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'clear' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast('Cleared all hand-eye samples');
+          const panel = document.getElementById('handeye-results-panel');
+          if (panel) panel.style.display = 'none';
+          fetchHandEyeCalibStatus();
+        }
+      } catch (err) {
+        showToast('Error clearing samples');
+      }
+    }
+
+    async function calculateHandEyeTransformation() {
+      const method = document.getElementById('handeye-solver-method')?.value || 'TSAI';
+      try {
+        const btn = document.getElementById('btn-handeye-calculate');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = `Solving Hand-Eye (${method})...`;
+        }
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'calculate', method: method })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Hand-Eye transformation solved (${method})!`);
+          fetchHandEyeCalibStatus();
+        } else {
+          showToast(data.error || 'Hand-Eye calculation failed');
+        }
+      } catch (err) {
+        showToast('Error solving hand-eye transformation');
+      } finally {
+        const btn = document.getElementById('btn-handeye-calculate');
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Calculate Hand-Eye Transformation';
+        }
+      }
+    }
+
+    async function saveHandEyeToDisk() {
+      const filename = (document.getElementById('handeye-filename')?.value || 'hand_eye.npz').trim();
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'save', filename: filename })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Hand-Eye matrix saved to ${data.filename}!`);
+        } else {
+          showToast(data.error || 'Failed to save hand-eye file');
+        }
+      } catch (err) {
+        showToast('Error saving hand-eye calibration');
+      }
+    }
+
+    async function applyHandEyeToActive() {
+      const filename = (document.getElementById('handeye-filename')?.value || 'hand_eye.npz').trim();
+      try {
+        const res = await fetch('/api/calib/handeye', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'apply', filename: filename })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Applied ${data.active_hand_eye_file} to active system and hot-reloaded!`);
+          loadConfiguration();
+        } else {
+          showToast(data.error || 'Failed to apply hand-eye calibration');
+        }
+      } catch (err) {
+        showToast('Error applying hand-eye calibration');
+      }
+    }
+
+    // Spacebar capture shortcut
+    document.addEventListener('keydown', (e) => {
+      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+        return;
+      }
+      if (e.code === 'Space') {
+        if (currentTab === 'camera-calib') {
+          e.preventDefault();
+          captureCameraSample();
+        } else if (currentTab === 'handeye-calib' && currentHandEyeMode === 'manual') {
+          e.preventDefault();
+          captureHandEyeManualSample();
+        }
+      }
+    });
+
     // Auto-poll state every 200ms
     setInterval(updateState, 200);
     setInterval(() => {
       const teachTab = document.getElementById('tab-teach');
       if (teachTab && teachTab.classList.contains('active')) {
         fetchTeachPose();
+      }
+      if (currentTab === 'camera-calib') {
+        fetchCameraCalibStatus();
+      } else if (currentTab === 'handeye-calib') {
+        fetchHandEyeCalibStatus();
       }
     }, 200);
     updateState();
@@ -6258,7 +8184,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
     try {
       const savedTab = sessionStorage.getItem('active_tab');
-      if (savedTab && ['station', 'waypoints', 'config', 'teach'].includes(savedTab)) {
+      if (savedTab && ['station', 'waypoints', 'config', 'teach', 'camera-calib', 'handeye-calib'].includes(savedTab)) {
         switchTab(savedTab);
       }
     } catch(e) {}
@@ -6295,6 +8221,9 @@ def make_app(state: SystemState, robot_worker: RobotWorker) -> tornado.web.Appli
             (r"/api/teach/mode", TeachApiHandler),
             (r"/api/teach/stage", TeachApiHandler),
             (r"/api/teach/commit", TeachApiHandler),
+            (r"/api/calib/overlay", CalibOverlayApiHandler),
+            (r"/api/calib/camera", CameraCalibApiHandler),
+            (r"/api/calib/handeye", HandEyeCalibApiHandler),
         ],
         system_state=state,
         robot_worker=robot_worker,
