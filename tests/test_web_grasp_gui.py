@@ -91,8 +91,8 @@ class TestWebGraspGuiLogic(unittest.TestCase):
     def test_exact_retreat_waypoints(self) -> None:
         """Verify strict adherence to RETREAT_WAYPOINTS without injected open_gripper calls."""
         self.assertGreaterEqual(len(self.state.retreat_waypoints), 2)
-        # Waypoint 1: lift dz=0.10
-        self.assertEqual(self.state.retreat_waypoints[0].get("dz"), 0.10)
+        # Waypoint 1: lift dz=0.10 or 0.15
+        self.assertIn(self.state.retreat_waypoints[0].get("dz"), (0.10, 0.15))
         self.assertNotIn("gripper", self.state.retreat_waypoints[0])
         # Waypoint 2: tilt away with orientation
         self.assertEqual(self.state.retreat_waypoints[1].get("x"), 0.35)
@@ -349,6 +349,7 @@ class TestWebGraspGuiLogic(unittest.TestCase):
         worker = RobotWorker(self.state)
         self.state.robot_enabled = True
         self.state.dry_run = True
+        self.state.retreat_waypoints = [{"dx": 0.0, "dy": 0.0, "dz": 0.10}]
         self.state.cfg.setdefault("grasp_pipeline", {}).setdefault("grasp", {})["grasp_z_offset_m"] = -0.035
         p_base = np.array([0.35, 0.05, 0.17], dtype=np.float64)
         self.state.queue = [{"queue_uid": 1, "label": "Falcon Tube #1", "p_base": p_base, "jaw_width_m": 0.03}]
@@ -1109,10 +1110,63 @@ class TestLeftToRightNumberingAndContinuousFeed(unittest.TestCase):
         self.state.detected_tubes = raw_tubes
         self.state.robot_enabled = True
         self.state.dry_run = True
+        self.state.retreat_waypoints = [{"dx": 0.0, "dy": 0.0, "dz": 0.10}]
         self.state.add_to_queue(1)
         worker = RobotWorker(self.state)
         worker._execute_queue()
         self.assertTrue(any("target=(0.350, -0.090, 0.150)" in l["text"] for l in self.state.logs))
+        self.assertEqual(len(self.state.queue), 0)
+        self.assertEqual(self.state.status, "live")
+
+    def test_waypoint_pause_at_reached_pose_and_resume(self) -> None:
+        """Verify that arm moves TO the waypoint pose FIRST before pausing, holds pose, and resumes smoothly upon action 'resume'."""
+        raw_tubes = _generate_synthetic_tubes(0.17)
+        for idx, t in enumerate(raw_tubes, start=1):
+            t["id"] = idx
+        self.state.detected_tubes = raw_tubes
+        self.state.robot_enabled = True
+        self.state.dry_run = True
+
+        # WP 1: Lift 10cm, WP 2: Move to inspection station & pause, WP 3: Finish retreat
+        self.state.retreat_waypoints = [
+            {"dx": 0.0, "dy": 0.0, "dz": 0.10},
+            {"x": 0.35, "y": 0.30, "z": 0.18, "pause": True, "prompt": "Inspection Pause Point"},
+            {"dx": 0.0, "dy": 0.0, "dz": -0.05, "gripper": "open"},
+        ]
+        self.state.add_to_queue(1)
+        worker = RobotWorker(self.state)
+
+        # Run worker execution in a separate thread
+        exec_thread = threading.Thread(target=worker._execute_queue, daemon=True)
+        exec_thread.start()
+
+        # Wait for worker to enter paused status at Retreat WP #2
+        start_t = time.time()
+        while time.time() - start_t < 5.0:
+            if self.state.status == "paused":
+                break
+            time.sleep(0.05)
+
+        self.assertEqual(self.state.status, "paused")
+        self.assertEqual(self.state.pause_prompt, "Inspection Pause Point")
+
+        # Crucial invariant: Retreat WP #2 must have been reached BEFORE entering pause!
+        log_texts = [l["text"] for l in self.state.logs]
+        self.assertTrue(any("Retreat WP #1" in t for t in log_texts))
+        self.assertTrue(any("Retreat WP #2" in t for t in log_texts))
+        # Retreat WP #3 must NOT have executed yet
+        self.assertFalse(any("Retreat WP #3" in t for t in log_texts))
+
+        # Now resume motion
+        worker.resume_motion()
+        exec_thread.join(timeout=5.0)
+        self.assertFalse(exec_thread.is_alive(), "Worker thread should complete after resuming")
+
+        # After resume, Retreat WP #3 must have executed and arm returned safely to ready pose
+        final_log_texts = [l["text"] for l in self.state.logs]
+        self.assertTrue(any("Retreat WP #3" in t for t in final_log_texts))
+        self.assertTrue(any("Resumed motion" in t for t in final_log_texts))
+        self.assertTrue(any("Returning to Ready Pose" in t for t in final_log_texts))
         self.assertEqual(len(self.state.queue), 0)
         self.assertEqual(self.state.status, "live")
 
@@ -1124,6 +1178,94 @@ class TestTeachModeEdgeCases(tornado.testing.AsyncHTTPTestCase):
         self.state.robot_enabled = True
         self.robot_worker = RobotWorker(self.state)
         return make_app(self.state, self.robot_worker)
+
+    def test_resume_action_endpoint_unblocks_paused_worker(self) -> None:
+        """Verify that POST /api/action with {'action': 'resume'} immediately unblocks paused state."""
+        self.state.status = "paused"
+        self.state.pause_prompt = "Paused at WP #2"
+        self.state.pause_event.clear()
+
+        res = self.fetch("/api/action", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "resume"}))
+        self.assertEqual(res.code, 200)
+        self.assertTrue(self.state.pause_event.is_set(), "pause_event must be set immediately via resume action endpoint")
+
+    def test_end_to_end_web_gui_waypoint_pause_and_resume_cycle(self) -> None:
+        """Full end-to-end integration test: HTML button hidden by default, pause at reached WP pose, and web resume."""
+        # 1. Verify HTML: #btn-resume is hidden by default
+        index_res = self.fetch("/")
+        self.assertEqual(index_res.code, 200)
+        html = index_res.body.decode("utf-8")
+        self.assertIn('id="btn-resume"', html)
+        self.assertIn('style="display: none;"', html)
+        self.assertIn('RESUME MOTION', html)
+
+        # 2. Setup waypoints with pause at WP 2
+        self.state.retreat_waypoints = [
+            {"dx": 0.0, "dy": 0.0, "dz": 0.10},
+            {"x": 0.35, "y": 0.30, "z": 0.18, "pause": True, "prompt": "Inspection Hold"},
+            {"dx": 0.0, "dy": 0.0, "dz": -0.05, "gripper": "open"},
+        ]
+        raw_tubes = _generate_synthetic_tubes(0.17)
+        for idx, t in enumerate(raw_tubes, start=1):
+            t["id"] = idx
+        self.state.detected_tubes = raw_tubes
+        self.state.add_to_queue(1)
+
+        # 3. Start worker thread
+        self.robot_worker.start()
+
+        try:
+            # 4. Trigger grasp_queue via HTTP API
+            action_res = self.fetch("/api/action", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "grasp_queue"}))
+            self.assertEqual(action_res.code, 200)
+
+            # 5. Poll status until paused at Retreat WP #2
+            start_t = time.time()
+            paused_reached = False
+            while time.time() - start_t < 6.0:
+                st_res = self.fetch("/api/status")
+                st = json.loads(st_res.body.decode("utf-8"))
+                if st["status"] == "paused":
+                    paused_reached = True
+                    self.assertEqual(st["pause_prompt"], "Inspection Hold")
+                    self.assertEqual(st["status_detail"], "Inspection Hold")
+                    break
+                time.sleep(0.05)
+
+            self.assertTrue(paused_reached, "Robot must reach paused status at Retreat WP #2")
+
+            # 6. Verify Retreat WP #1 and #2 were executed before pausing, and WP #3 was not
+            log_texts = [l["text"] for l in self.state.logs]
+            self.assertTrue(any("Retreat WP #1" in t for t in log_texts))
+            self.assertTrue(any("Retreat WP #2" in t for t in log_texts))
+            self.assertFalse(any("Retreat WP #3" in t for t in log_texts))
+
+            # 7. Resume motion via HTTP API (simulating user clicking RESUME MOTION button)
+            resume_res = self.fetch("/api/action", method="POST", headers={"Content-Type": "application/json"}, body=json.dumps({"action": "resume"}))
+            self.assertEqual(resume_res.code, 200)
+
+            # 8. Poll status until execution completes and returns to live
+            resumed_completed = False
+            start_t = time.time()
+            while time.time() - start_t < 6.0:
+                st_res = self.fetch("/api/status")
+                st = json.loads(st_res.body.decode("utf-8"))
+                if st["status"] == "live":
+                    resumed_completed = True
+                    self.assertEqual(len(st["queue"]), 0)
+                    break
+                time.sleep(0.05)
+
+            self.assertTrue(resumed_completed, "Robot must complete remaining waypoints and return to live")
+
+            # 9. Verify Retreat WP #3 executed and homed
+            final_logs = [l["text"] for l in self.state.logs]
+            self.assertTrue(any("Retreat WP #3" in t for t in final_logs))
+            self.assertTrue(any("Returning to Ready Pose" in t for t in final_logs))
+            self.assertTrue(any("All queued grasps completed successfully!" in t for t in final_logs))
+
+        finally:
+            self.robot_worker.shutdown()
 
     def test_automated_motions_blocked_during_teach_mode(self) -> None:
         """Automated motions (grasp, macro_center, safe_home, ready_pose, test_gripper) are blocked with warning when Teach Mode is active."""

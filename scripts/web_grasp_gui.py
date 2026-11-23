@@ -324,6 +324,16 @@ def _compute_camera_centering_tcp_pose(
     return float(tcp_x), float(tcp_y), float(scan_z)
 
 
+def _is_pure_pause(wp: Any) -> bool:
+    """Check if waypoint is a dedicated pause action rather than a motion waypoint."""
+    if callable(wp):
+        return True
+    if isinstance(wp, dict):
+        has_coords = any(k in wp for k in ("x", "y", "z", "dx", "dy", "dz", "joints"))
+        return bool(wp.get("pause", False)) and not has_coords
+    return False
+
+
 def _resolve_waypoint_pose(
     wp: dict[str, Any],
     grasp_xyz: tuple[float, float, float],
@@ -1202,7 +1212,10 @@ class VisionWorker(threading.Thread):
                     cv2.putText(display, coord_text, (x1 + 3, coord_y1 + ch + 1), cv2.FONT_HERSHEY_SIMPLEX, coord_scale, (0, 255, 255) if is_queued else (220, 220, 220), 1, cv2.LINE_AA)
 
                 # Top Status Pill Banner: Active in all states
-                if is_exec:
+                if self.state.status == "paused":
+                    banner_color = (0, 215, 255)  # Amber gold / cyan during paused state
+                    status_label = f"PAUSED | {detail_text}"
+                elif is_exec:
                     banner_color = (0, 140, 255)  # Amber orange during execution
                     status_label = f"{status_text} | {detail_text}"
                 else:
@@ -1260,6 +1273,32 @@ class RobotWorker(threading.Thread):
     def submit(self, action: str, data: Any = None) -> None:
         self.command_queue.append((action, data))
         self.command_event.set()
+
+    def resume_motion(self) -> None:
+        """Immediately unblocks the robot worker if paused at a waypoint (bypasses command queue to avoid deadlock)."""
+        self.state.pause_event.set()
+
+    def _wait_waypoint_pause(self, prompt: str, label: str, idx: int, total: int) -> None:
+        """Pause execution at current waypoint pose until operator clicks 'Resume' or hits Emergency Stop."""
+        with self.state.lock:
+            self.state.status = "paused"
+            self.state.pause_prompt = prompt
+            self.state.status_detail = prompt
+            self.state.pause_event.clear()
+
+        self.state.log(f"  [PAUSED] {prompt} -> Arm holding pose steady. Click 'Resume from Pause' to continue...")
+        while not self.abort_event.is_set():
+            if self.state.pause_event.wait(timeout=0.2):
+                break
+
+        if self.abort_event.is_set():
+            raise ExecutionAborted("Emergency stop requested during pause.")
+
+        with self.state.lock:
+            self.state.status = "executing"
+            self.state.status_detail = f"Grasping {label} ({idx}/{total})"
+            self.state.pause_prompt = ""
+        self.state.log("  Resumed motion. Continuing remaining waypoints...")
 
     def trigger_emergency_stop(self) -> None:
         """Immediately aborts any running robot execution and initiates emergency stop:
@@ -1726,20 +1765,10 @@ class RobotWorker(threading.Thread):
                 for aw_idx, wp in enumerate(approach_wps, start=1):
                     if self.abort_event.is_set():
                         raise ExecutionAborted("Emergency stop requested during approach.")
-                    if wp.get("pause", False):
-                        prompt = wp.get("prompt", f"Paused at Approach WP #{aw_idx}")
-                        with self.state.lock:
-                            self.state.status = "paused"
-                            self.state.pause_prompt = prompt
-                            self.state.pause_event.clear()
-                        self.state.log(f"  [PAUSED] {prompt} -> Waiting for web 'Resume' click...")
-                        self.state.pause_event.wait()
-                        if self.abort_event.is_set():
-                            raise ExecutionAborted("Emergency stop requested during pause.")
-                        with self.state.lock:
-                            self.state.status = "executing"
-                            self.state.status_detail = f"Grasping {label} ({idx}/{total})"
-                        self.state.log("  Resumed motion.")
+                    if _is_pure_pause(wp):
+                        prompt = wp.get("prompt", f"Paused at Approach WP #{aw_idx}") if isinstance(wp, dict) else f"Paused at Approach WP #{aw_idx}"
+                        self._wait_waypoint_pause(prompt, label, idx, total)
+                        continue
 
                     wx, wy, wz, wr, wpitch, wyaw, wdur = _resolve_waypoint_pose(wp, grasp_xyz, rpy_cfg)
                     self.state.log(f"  Approach WP #{aw_idx}: ({wx:.3f}, {wy:.3f}, {wz:.3f})")
@@ -1750,6 +1779,10 @@ class RobotWorker(threading.Thread):
                     else:
                         if self.abort_event.wait(timeout=0.2):
                             raise ExecutionAborted("Emergency stop requested.")
+
+                    if isinstance(wp, dict) and wp.get("pause", False):
+                        prompt = wp.get("prompt", f"Paused at Approach WP #{aw_idx}")
+                        self._wait_waypoint_pause(prompt, label, idx, total)
 
                 # 2. Pre-Grasp Hover
                 if self.abort_event.is_set():
@@ -1795,20 +1828,10 @@ class RobotWorker(threading.Thread):
                 for rw_idx, wp in enumerate(retreat_wps, start=1):
                     if self.abort_event.is_set():
                         raise ExecutionAborted("Emergency stop requested during retreat waypoints.")
-                    if wp.get("pause", False):
-                        prompt = wp.get("prompt", f"Paused at Retreat WP #{rw_idx}")
-                        with self.state.lock:
-                            self.state.status = "paused"
-                            self.state.pause_prompt = prompt
-                            self.state.pause_event.clear()
-                        self.state.log(f"  [PAUSED] {prompt} -> Waiting for web 'Resume' click...")
-                        self.state.pause_event.wait()
-                        if self.abort_event.is_set():
-                            raise ExecutionAborted("Emergency stop requested during pause.")
-                        with self.state.lock:
-                            self.state.status = "executing"
-                            self.state.status_detail = f"Grasping {label} ({idx}/{total})"
-                        self.state.log("  Resumed motion.")
+                    if _is_pure_pause(wp):
+                        prompt = wp.get("prompt", f"Paused at Retreat WP #{rw_idx}") if isinstance(wp, dict) else f"Paused at Retreat WP #{rw_idx}"
+                        self._wait_waypoint_pause(prompt, label, idx, total)
+                        continue
 
                     wx, wy, wz, wr, wpitch, wyaw, wdur = _resolve_waypoint_pose(wp, grasp_xyz, rpy_cfg)
                     self.state.log(f"  Retreat WP #{rw_idx}: ({wx:.3f}, {wy:.3f}, {wz:.3f})")
@@ -1819,6 +1842,10 @@ class RobotWorker(threading.Thread):
                     else:
                         if self.abort_event.wait(timeout=0.3):
                             raise ExecutionAborted("Emergency stop requested.")
+
+                    if isinstance(wp, dict) and wp.get("pause", False):
+                        prompt = wp.get("prompt", f"Paused at Retreat WP #{rw_idx}")
+                        self._wait_waypoint_pause(prompt, label, idx, total)
 
                 # 6. Return to Ready Pose (Approach Waypoint 0) with open_at_ready=True
                 if self.abort_event.is_set():
@@ -2457,7 +2484,7 @@ class ActionApiHandler(tornado.web.RequestHandler):
                     self.write(json.dumps({"success": False, "error": "Teach Mode is active. Stop Teach Mode first."}))
                     return
 
-        if action == "grasp":
+        if action in ("grasp", "grasp_queue"):
             with state.lock:
                 if state.status == "executing":
                     self.write(json.dumps({"error": "Already executing"}))
@@ -2507,7 +2534,7 @@ class ActionApiHandler(tornado.web.RequestHandler):
             self.write(json.dumps({"success": True}))
 
         elif action == "resume":
-            robot_worker.submit("resume")
+            robot_worker.resume_motion()
             self.write(json.dumps({"success": True}))
 
         elif action == "clear_logs":
@@ -4572,8 +4599,8 @@ INDEX_HTML = """<!DOCTYPE html>
 
             <!-- Action Buttons -->
             <div class="actions-grid">
-              <button id="btn-resume" class="btn-main btn-resume" onclick="resumeMotion()">
-                RESUME FROM PAUSE
+              <button id="btn-resume" class="btn-main btn-resume" onclick="resumeMotion()" style="display: none;">
+                RESUME MOTION
               </button>
               <button id="btn-grasp" class="btn-main btn-grasp" onclick="graspQueue()">
                 GRASP QUEUE
@@ -5925,16 +5952,22 @@ INDEX_HTML = """<!DOCTYPE html>
 
         document.getElementById('badge-mode').innerText = data.dry_run ? 'Simulation Mode' : (data.robot_connected ? 'Hardware Connected' : 'Simulated');
 
-        // Resume Button visibility
+        // Resume Button visibility: strictly shown only when robot is paused
         const resumeBtn = document.getElementById('btn-resume');
-        if (data.status === 'paused') {
-          resumeBtn.classList.add('active');
-        } else {
-          resumeBtn.classList.remove('active');
+        if (resumeBtn) {
+          if (data.status === 'paused') {
+            resumeBtn.classList.add('active');
+            resumeBtn.style.display = 'flex';
+            const promptTag = data.pause_prompt ? ` (${data.pause_prompt})` : '';
+            resumeBtn.innerHTML = `RESUME MOTION <span style="font-size:0.75rem; font-weight:normal; margin-left:6px; opacity:0.85;">${promptTag}</span>`;
+          } else {
+            resumeBtn.classList.remove('active');
+            resumeBtn.style.display = 'none';
+          }
         }
 
         // Grasp button disabled state
-        document.getElementById('btn-grasp').disabled = (currentQueue.length === 0 || data.status === 'executing');
+        document.getElementById('btn-grasp').disabled = (currentQueue.length === 0 || data.status === 'executing' || data.status === 'paused');
 
         // Render Tube Buttons
         renderTubesBar(currentTubes, currentQueue);
