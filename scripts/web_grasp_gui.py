@@ -63,7 +63,9 @@ try:
         compute_fk,
         pad_q_for_model,
         get_end_effector_frame_id,
+        pos_rot_to_se3,
     )
+    from reBotArm_control_py.kinematics.inverse_kinematics import solve_ik
 except ImportError:
     RebotArm = None  # type: ignore
     RebotArmEndPose = None  # type: ignore
@@ -73,6 +75,8 @@ except ImportError:
     compute_fk = None  # type: ignore
     pad_q_for_model = None  # type: ignore
     get_end_effector_frame_id = None  # type: ignore
+    pos_rot_to_se3 = None  # type: ignore
+    solve_ik = None  # type: ignore
 
 from utils.camera_utils import (
     compose_cam_to_base_transform,
@@ -134,6 +138,14 @@ GRASP_MOVE_DURATION: float = 2.0
 RETREAT_WAYPOINTS: list[dict[str, Any]] = [
     {"dx": 0.00, "dy": 0.00, "dz": 0.10, "duration": 2.0},
     {"x": 0.35, "y": 0.30, "z": 0.18, "roll": -0.8, "pitch": 0.0, "yaw": 1.2, "duration": 3.0},
+]
+
+# Default Cartesian Fixed Sequence Waypoints (for non-vision sequential execution)
+DEFAULT_FIXED_WAYPOINTS: list[dict[str, Any]] = [
+    {"x": 0.35, "y": 0.00, "z": 0.28, "roll": 0.00, "pitch": 0.70, "yaw": 0.00, "duration": 2.5, "gripper": "open", "gripper_force": None},
+    {"x": 0.35, "y": 0.00, "z": 0.14, "roll": 0.00, "pitch": 0.70, "yaw": 0.00, "duration": 2.0, "gripper": "close", "gripper_force": 1.2},
+    {"x": 0.35, "y": 0.00, "z": 0.28, "roll": 0.00, "pitch": 0.70, "yaw": 0.00, "duration": 2.0, "gripper": None, "gripper_force": None},
+    {"x": 0.25, "y": -0.20, "z": 0.15, "roll": 0.00, "pitch": 0.70, "yaw": 0.00, "duration": 3.0, "gripper": "open", "gripper_force": None},
 ]
 
 # Preset 50 Cartesian Poses for Eye-in-Hand Calibration (from scripts/collect_handeye_eih.py)
@@ -373,6 +385,7 @@ def _handle_waypoint_gripper(
     gripper_cmd: Any,
     dry_run: bool = False,
     ready_open_m: Optional[float] = None,
+    gripper_force: Optional[float] = None,
 ) -> None:
     if gripper_cmd is None or dry_run or grasp_driver is None:
         return
@@ -385,7 +398,14 @@ def _handle_waypoint_gripper(
             open_width = ready_open_m if ready_open_m is not None else GRIPPER_READY_OPEN_M
             grasp_driver.open_gripper(distance_m=open_width)
         elif cmd == "close":
-            grasp_driver.open_gripper(distance_m=0.0)
+            # Compliant force-controlled closing
+            if hasattr(grasp_driver, "grasp"):
+                if gripper_force is not None and float(gripper_force) > 0.0:
+                    grasp_driver.grasp(force=float(gripper_force))
+                else:
+                    grasp_driver.grasp()
+            else:
+                grasp_driver.open_gripper(distance_m=0.0)
 
 
 def _get_live_arm_pose(state: Any) -> dict[str, Any]:
@@ -539,6 +559,10 @@ class SystemState:
         # Approach and Retreat Waypoints & Motion Parameters
         self.approach_waypoints: list[dict[str, Any]] = []
         self.retreat_waypoints: list[dict[str, Any]] = []
+        self.fixed_waypoints: list[dict[str, Any]] = []
+        self.fixed_step_event: threading.Event = threading.Event()
+        self.fixed_current_wp_idx: int = 0
+        self.fixed_current_cycle: int = 0
         self.fixed_grasp_rpy: dict[str, float] = dict(FIXED_GRASP_RPY)
         self.pregrasp_config: dict[str, Any] = dict(PREGRASP_OFFSET_BASE)
         self.pregrasp_config["enabled"] = ENABLE_PREGRASP
@@ -667,6 +691,11 @@ class SystemState:
                     else:
                         self.retreat_waypoints = copy.deepcopy(RETREAT_WAYPOINTS)
 
+                    if "fixed_sequence" in wps and isinstance(wps["fixed_sequence"], list):
+                        self.fixed_waypoints = copy.deepcopy(wps["fixed_sequence"])
+                    else:
+                        self.fixed_waypoints = copy.deepcopy(DEFAULT_FIXED_WAYPOINTS)
+
                     m_params = wps_doc.get("motion_parameters", {})
                     if "fixed_grasp_rpy" in m_params and isinstance(m_params["fixed_grasp_rpy"], dict):
                         self.fixed_grasp_rpy = dict(m_params["fixed_grasp_rpy"])
@@ -698,13 +727,14 @@ class SystemState:
                 cfg_wps = self.cfg.get("waypoints", {})
                 self.approach_waypoints = copy.deepcopy(cfg_wps.get("approach", APPROACH_WAYPOINTS))
                 self.retreat_waypoints = copy.deepcopy(cfg_wps.get("retreat", RETREAT_WAYPOINTS))
+                self.fixed_waypoints = copy.deepcopy(cfg_wps.get("fixed_sequence", DEFAULT_FIXED_WAYPOINTS))
                 self.fixed_grasp_rpy = dict(FIXED_GRASP_RPY)
                 self.pregrasp_config = dict(PREGRASP_OFFSET_BASE)
                 self.pregrasp_config["enabled"] = ENABLE_PREGRASP
                 self.log(f"Using default waypoints: {len(self.approach_waypoints)} approach, {len(self.retreat_waypoints)} retreat.")
 
     def save_waypoints_to_disk(self) -> bool:
-        """Saves current approach and retreat waypoints to config/waypoints.yaml on disk."""
+        """Saves current approach, retreat, and fixed sequence waypoints to config/waypoints.yaml on disk."""
         with self.lock:
             try:
                 wps_doc = {}
@@ -718,6 +748,7 @@ class SystemState:
                 wps_doc.setdefault("waypoints", {})
                 wps_doc["waypoints"]["approach"] = copy.deepcopy(self.approach_waypoints)
                 wps_doc["waypoints"]["retreat"] = copy.deepcopy(self.retreat_waypoints)
+                wps_doc["waypoints"]["fixed_sequence"] = copy.deepcopy(self.fixed_waypoints)
 
                 wps_doc.setdefault("motion_parameters", {})
                 wps_doc["motion_parameters"]["fixed_grasp_rpy"] = getattr(self, "fixed_grasp_rpy", FIXED_GRASP_RPY)
@@ -1300,12 +1331,19 @@ class RobotWorker(threading.Thread):
             self.state.pause_prompt = ""
         self.state.log("  Resumed motion. Continuing remaining waypoints...")
 
+    def step_fixed_motion(self) -> None:
+        """Unblocks Step-by-Step execution in Fixed Motion."""
+        with self.state.lock:
+            self.state.fixed_step_event.set()
+        self.state.log("  [STEP] Next waypoint step triggered by operator...")
+
     def trigger_emergency_stop(self) -> None:
         """Immediately aborts any running robot execution and initiates emergency stop:
-        Follows strictly: 1. STOP -> 2. RETURN HOME (open gripper) -> 3. DISABLE.
+        Follows strictly: 1. STOP & FREEZE -> 2. HOLD 3s -> 3. RETURN HOME (ctrl.safe_home()) -> 4. DISABLE.
         """
         self.abort_event.set()
         self.state.pause_event.set()
+        self.state.fixed_step_event.set()
 
         with self.state.lock:
             self.state.status = "executing"
@@ -1317,6 +1355,10 @@ class RobotWorker(threading.Thread):
         if ctrl is not None and hasattr(ctrl, "_stop_send"):
             try:
                 ctrl._stop_send.set()
+                if hasattr(ctrl, "rebotarm") and hasattr(ctrl.rebotarm, "get_current_arm_pos"):
+                    q_cur = ctrl.rebotarm.get_current_arm_pos()
+                    if q_cur is not None and len(q_cur) == getattr(ctrl, "_n", 6):
+                        ctrl._q_target[:] = q_cur
             except Exception:
                 pass
 
@@ -1338,15 +1380,17 @@ class RobotWorker(threading.Thread):
         """
         Executes emergency stop strictly in order:
         1. STOP: Running step halted, abort flag cleared for safe homing motion.
-        2. RETURN HOME: Open gripper to Ready Open Width, safely home the robot arm.
-        3. DISABLE: Disable robot motors (torque released).
+        2. FREEZE: Freeze at current position for 3 seconds with live countdown.
+        3. RETURN HOME: Open gripper to Ready Open Width, safely home robot arm via ctrl.safe_home().
+           Does NOT query config file (config only defines ready_pose, NOT home pose).
+        4. DISABLE: Disable robot motors (torque released).
         """
         self.abort_event.clear()
-        self.state.log_warning("[EMERGENCY STOP] Step 1/3: Execution stopped immediately.")
+        self.state.log_warning("[EMERGENCY STOP] Step 1/4: Execution stopped immediately.")
 
         with self.state.lock:
             self.state.status = "executing"
-            self.state.status_detail = "Emergency Stop: Returning Home (Gripper Opening)"
+            self.state.status_detail = "Emergency Stop: Freezing at Current Position (3s)..."
             ctrl = self.state.controller
             driver = self.state.grasp_driver
             arm = self.state.arm
@@ -1363,6 +1407,17 @@ class RobotWorker(threading.Thread):
             except Exception:
                 pass
 
+        # Step 2: Freeze at stopped position for 3.0 seconds
+        self.state.log_warning("[EMERGENCY STOP] Step 2/4: Freezing at current position for 3 seconds...")
+        is_mock = str(type(ctrl)).find("Mock") != -1 or str(type(arm)).find("Mock") != -1
+        for remaining in (3, 2, 1):
+            with self.state.lock:
+                self.state.status_detail = f"Emergency Stop: Frozen at current position ({remaining}s remaining)..."
+            if not dry and not is_mock:
+                time.sleep(1.0)
+            else:
+                time.sleep(0.02)
+
         if not is_en and not dry:
             self.state.log_warning("[EMERGENCY STOP] Robot motors already disabled; holding safe stopped state.")
             with self.state.lock:
@@ -1370,8 +1425,11 @@ class RobotWorker(threading.Thread):
                 self.state.status_detail = "Emergency Stop: Robot Disabled"
             return
 
-        # Step 2: RETURN HOME with gripper state open (similar to Ready Open Width)
-        self.state.log(f"[EMERGENCY STOP] Step 2/3: Opening gripper to Ready Open Width ({ready_open_w * 100:.1f} cm) and returning to Safe Home...")
+        # Step 3: RETURN HOME with gripper state open (calling ctrl.safe_home(), matching CV tab logic)
+        self.state.log(f"[EMERGENCY STOP] Step 3/4: Opening gripper to Ready Open Width ({ready_open_w * 100:.1f} cm) and returning to Safe Home...")
+        with self.state.lock:
+            self.state.status_detail = "Emergency Stop: Returning Home (Gripper Opening)"
+
         if not dry:
             if driver is not None:
                 try:
@@ -1382,11 +1440,8 @@ class RobotWorker(threading.Thread):
             try:
                 if ctrl is not None and getattr(ctrl, "_running", False):
                     if hasattr(ctrl, "safe_home"):
-                        self.state.log("[EMERGENCY STOP] Moving arm to Safe Home pose...")
+                        self.state.log("[EMERGENCY STOP] Moving arm to Safe Home pose (joint zeros)...")
                         ctrl.safe_home()
-                    else:
-                        ready_cfg = self.state.cfg.get("robot", {}).get("ready_pose", LOCAL_READY_POSE)
-                        _move_ready(ctrl, ready_cfg, grasp_driver=driver, open_at_ready=True, ready_open_m=ready_open_w)
                 self.state.log_success("[EMERGENCY STOP] Arm returned to Safe Home.")
             except Exception as e:
                 self.state.log_error(f"[EMERGENCY STOP] Safe home motion error: {e}")
@@ -1394,8 +1449,8 @@ class RobotWorker(threading.Thread):
             time.sleep(0.1)
             self.state.log_success(f"[EMERGENCY STOP] [Dry Run] Gripper opened to {ready_open_w * 100:.1f} cm and arm returned to Safe Home.")
 
-        # Step 3: DISABLE robot motors
-        self.state.log("[EMERGENCY STOP] Step 3/3: Disabling robot motors (torque released)...")
+        # Step 4: DISABLE robot motors
+        self.state.log("[EMERGENCY STOP] Step 4/4: Disabling robot motors (torque released)...")
         with self.state.lock:
             self.state.status_detail = "Emergency Stop: Disabling Motors"
 
@@ -1511,7 +1566,7 @@ class RobotWorker(threading.Thread):
                 action, data = self.command_queue.popleft()
 
                 # Block robot motions if robot is disabled or in teach mode
-                if action in ("grasp_queue", "macro_center", "safe_home", "ready_pose", "test_gripper", "start_auto_handeye"):
+                if action in ("grasp_queue", "macro_center", "safe_home", "ready_pose", "test_gripper", "start_auto_handeye", "run_fixed_sequence", "step_fixed_motion"):
                     with self.state.lock:
                         if not self.state.robot_enabled:
                             self.state.log_warning("Robot disabled. Enable robot first.", source="RobotWorker")
@@ -1531,6 +1586,10 @@ class RobotWorker(threading.Thread):
                         self._execute_emergency_stop()
                     elif action == "grasp_queue":
                         self._execute_queue()
+                    elif action == "run_fixed_sequence":
+                        self._execute_fixed_sequence(data or {})
+                    elif action == "step_fixed_motion":
+                        self.step_fixed_motion()
                     elif action == "macro_center":
                         self._execute_macro_center(data)
                     elif action == "test_gripper":
@@ -2021,6 +2080,237 @@ class RobotWorker(threading.Thread):
             time.sleep(0.2)
             self.state.log_success(f"[Dry Run] Gripper width set to {width * 100:.1f} cm ({width:.3f} m).")
 
+    def validate_fixed_sequence_feasibility(self, waypoints: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+        """Pre-flight reachability and table boundary validator for fixed sequence waypoints."""
+        if waypoints is None:
+            with self.state.lock:
+                waypoints = copy.deepcopy(self.state.fixed_waypoints)
+
+        ctrl = self.state.controller
+        has_ik = (
+            ctrl is not None
+            and hasattr(ctrl, "_model")
+            and hasattr(ctrl, "_data")
+            and solve_ik is not None
+            and pos_rot_to_se3 is not None
+        )
+        results = []
+        all_valid = True
+
+        for idx, wp in enumerate(waypoints):
+            wx = float(wp.get("x", 0.35))
+            wy = float(wp.get("y", 0.0))
+            wz = float(wp.get("z", 0.28))
+            wr = float(wp.get("roll", 0.0))
+            wpitch = float(wp.get("pitch", 0.70))
+            wyaw = float(wp.get("yaw", 0.0))
+
+            z_safe = (wz >= 0.01)
+            ik_ok = True
+            err_msg = None
+
+            if not z_safe:
+                err_msg = f"Z={wz:.3f}m is below table safety limit (0.010m)"
+                all_valid = False
+            elif has_ik:
+                try:
+                    q_seed = np.zeros(getattr(ctrl, "_n", 6))
+                    if hasattr(ctrl, "rebotarm") and hasattr(ctrl.rebotarm, "get_state"):
+                        q_curr, _, _ = ctrl.rebotarm.get_state()
+                        q_seed = q_curr[:ctrl._n].copy()
+
+                    q_seed_padded = pad_q_for_model(ctrl._model, q_seed, ctrl._n) if pad_q_for_model is not None else q_seed
+                    T_target = pos_rot_to_se3(np.array([wx, wy, wz]), roll=wr, pitch=wpitch, yaw=wyaw)
+                    res = solve_ik(
+                        ctrl._model,
+                        ctrl._data,
+                        ctrl._end_frame_id,
+                        T_target,
+                        q_seed_padded,
+                        getattr(ctrl, "_ik_solver_params", None),
+                        controlled_joints=ctrl._n,
+                    )
+                    if hasattr(res, "success") and not res.success:
+                        ik_ok = False
+                        err_msg = f"IK solver did not converge (err={getattr(res, 'error', 0.0):.3e})"
+                        all_valid = False
+                except Exception as ex:
+                    ik_ok = False
+                    err_msg = f"IK check exception: {ex}"
+                    all_valid = False
+
+            results.append({
+                "index": idx + 1,
+                "x": wx,
+                "y": wy,
+                "z": wz,
+                "roll": wr,
+                "pitch": wpitch,
+                "yaw": wyaw,
+                "z_safe": z_safe,
+                "reachable": ik_ok,
+                "error": err_msg,
+            })
+
+        return {
+            "all_valid": all_valid,
+            "count": len(waypoints),
+            "details": results,
+        }
+
+    def _execute_fixed_sequence(self, options: dict[str, Any]) -> None:
+        """Executes the fixed Cartesian sequence without computer vision."""
+        self.state.check_and_reload_if_modified()
+        with self.state.lock:
+            if not self.state.robot_enabled:
+                self.state.log_warning("Robot disabled. Enable robot first.", source="RobotWorker")
+                return
+            wps = copy.deepcopy(self.state.fixed_waypoints)
+            self.state.status = "executing"
+            self.state.status_detail = "Fixed Motion: Starting Execution"
+
+        if not wps:
+            self.state.log_warning("[FIXED MOTION] No waypoints in Fixed Sequence.", source="RobotWorker")
+            with self.state.lock:
+                self.state.status = "live"
+                self.state.status_detail = "Fixed Motion: Sequence Empty"
+            return
+
+        mode = options.get("mode", "single")
+        repeat_count = int(options.get("repeat_count", 1)) if mode == "repeat" else 1
+        continuous = (mode == "loop")
+        inter_cycle_delay = float(options.get("inter_cycle_delay_s", 1.0))
+        is_step = (mode == "step")
+
+        ctrl = self.state.controller
+        driver = self.state.grasp_driver
+        dry = self.state.dry_run or ctrl is None
+        total_wps = len(wps)
+
+        cycle = 0
+        self.abort_event.clear()
+        self.state.fixed_step_event.clear()
+
+        self.state.log(f"[FIXED MOTION] Starting Fixed Motion ({mode.upper()} mode, {total_wps} waypoints)...")
+
+        try:
+            while continuous or cycle < repeat_count:
+                if self.abort_event.is_set():
+                    raise ExecutionAborted("Emergency stop requested.")
+
+                cycle += 1
+                with self.state.lock:
+                    self.state.fixed_current_cycle = cycle
+
+                cycle_str = f"Cycle {cycle}" + (f"/{repeat_count}" if mode == "repeat" else "")
+                self.state.log(f"[FIXED MOTION] --- {cycle_str} ({total_wps} waypoints) ---")
+
+                for wp_idx, wp in enumerate(wps):
+                    if self.abort_event.is_set():
+                        raise ExecutionAborted("Emergency stop requested.")
+
+                    with self.state.lock:
+                        self.state.fixed_current_wp_idx = wp_idx
+
+                    wx = float(wp.get("x", 0.35))
+                    wy = float(wp.get("y", 0.0))
+                    wz = float(wp.get("z", 0.28))
+                    wr = float(wp.get("roll", 0.0))
+                    wpitch = float(wp.get("pitch", 0.70))
+                    wyaw = float(wp.get("yaw", 0.0))
+                    wdur = float(wp.get("duration", 2.0))
+                    if wdur <= 0.0:
+                        wdur = 2.0
+                    grip_act = wp.get("gripper")
+                    grip_force = wp.get("gripper_force")
+
+                    # Step mode handling: wait for operator to trigger next step
+                    if is_step:
+                        self.state.fixed_step_event.clear()
+                        with self.state.lock:
+                            self.state.status = "waiting_step"
+                            self.state.status_detail = (
+                                f"Step Mode: Waiting for Next Step -> WP #{wp_idx + 1}/{total_wps} "
+                                f"(X: {wx:.3f}, Y: {wy:.3f}, Z: {wz:.3f})"
+                            )
+                        self.state.log(f"[FIXED MOTION] [STEP] Waiting user trigger for WP #{wp_idx + 1}/{total_wps}...")
+                        while not self.state.fixed_step_event.is_set():
+                            if self.abort_event.wait(timeout=0.1):
+                                raise ExecutionAborted("Emergency stop requested.")
+
+                        with self.state.lock:
+                            self.state.status = "executing"
+                            self.state.status_detail = (
+                                f"Step Mode: Executing WP #{wp_idx + 1}/{total_wps} "
+                                f"(X: {wx:.3f}, Y: {wy:.3f}, Z: {wz:.3f}) [Duration: {wdur:.1f}s]"
+                            )
+                    else:
+                        with self.state.lock:
+                            self.state.status = "executing"
+                            self.state.status_detail = (
+                                f"Fixed Motion: {cycle_str} - Executing WP #{wp_idx + 1}/{total_wps} "
+                                f"(X: {wx:.3f}, Y: {wy:.3f}, Z: {wz:.3f})"
+                            )
+
+                    # Table limit safety guard
+                    if wz < 0.01:
+                        self.state.log_error(
+                            f"[FIXED MOTION] Waypoint #{wp_idx + 1} Z ({wz:.3f}m) penetrates table boundary (min 0.010m). Halting.",
+                            source="FixedMotion",
+                        )
+                        raise ValueError(f"Waypoint #{wp_idx + 1} Z={wz:.3f}m below table limit")
+
+                    self.state.log(
+                        f"  WP #{wp_idx + 1}/{total_wps}: target=({wx:.3f}, {wy:.3f}, {wz:.3f}), "
+                        f"rpy=({wr:.2f}, {wpitch:.2f}, {wyaw:.2f}), dur={wdur:.1f}s, gripper={grip_act}"
+                    )
+
+                    if not dry:
+                        success = ctrl.move_to_traj(wx, wy, wz, wr, wpitch, wyaw, duration=wdur)
+                        if success is False:
+                            self.state.log_error(f"[FIXED MOTION] IK solve failed for WP #{wp_idx + 1}", source="FixedMotion")
+                            raise RuntimeError(f"IK solve failed for WP #{wp_idx + 1}")
+                        _wait_motion(ctrl, wdur, abort_event=self.abort_event)
+                        _handle_waypoint_gripper(
+                            driver,
+                            grip_act,
+                            dry_run=dry,
+                            ready_open_m=self.state.gripper_ready_open_m,
+                            gripper_force=grip_force,
+                        )
+                    else:
+                        if self.abort_event.wait(timeout=min(wdur, 0.2)):
+                            raise ExecutionAborted("Emergency stop requested.")
+                        _handle_waypoint_gripper(
+                            driver,
+                            grip_act,
+                            dry_run=dry,
+                            ready_open_m=self.state.gripper_ready_open_m,
+                            gripper_force=grip_force,
+                        )
+
+                # Inter-cycle delay for multi-cycle execution (uses abort_event for 0ms E-stop reaction)
+                if (continuous or cycle < repeat_count) and inter_cycle_delay > 0:
+                    with self.state.lock:
+                        self.state.status_detail = f"Fixed Motion: Inter-cycle delay ({inter_cycle_delay:.1f}s)..."
+                    self.state.log(f"[FIXED MOTION] Inter-cycle delay: {inter_cycle_delay:.1f}s...")
+                    if self.abort_event.wait(timeout=inter_cycle_delay):
+                        raise ExecutionAborted("Emergency stop requested during inter-cycle delay.")
+
+            self.state.log_success(f"[FIXED MOTION] Sequence completed successfully ({cycle} cycle(s), {total_wps} waypoints).")
+            with self.state.lock:
+                self.state.status = "live"
+                self.state.status_detail = f"Fixed Motion: Completed successfully ({cycle} cycle(s), {total_wps} waypoints)"
+
+        except ExecutionAborted as ea:
+            self.state.log_warning(f"[STOP] Fixed Motion aborted: {ea}")
+            raise
+        except Exception as e:
+            self.state.log_error(f"Fixed Motion execution failed: {e}", exc=e, source="FixedMotion")
+            with self.state.lock:
+                self.state.status = "live"
+                self.state.status_detail = f"Fixed Motion Error: {e}"
+
     def _execute_start_teach_mode(self) -> None:
         with self.state.lock:
             if self.state.teach_mode_active:
@@ -2473,7 +2763,7 @@ class ActionApiHandler(tornado.web.RequestHandler):
         action = body.get("action")
 
         # Block motion executions if robot is disabled or in teach mode
-        if action in ("grasp", "macro_center", "safe_home", "ready_pose", "test_gripper"):
+        if action in ("grasp", "macro_center", "safe_home", "ready_pose", "test_gripper", "run_fixed_sequence", "step_fixed_sequence"):
             with state.lock:
                 if not state.robot_enabled:
                     state.log_warning("Robot disabled. Enable robot first.", source="RobotControl")
@@ -2496,6 +2786,31 @@ class ActionApiHandler(tornado.web.RequestHandler):
                 state.status_detail = "Executing Picking Queue"
             robot_worker.submit("grasp_queue")
             self.write(json.dumps({"success": True}))
+
+        elif action == "run_fixed_sequence":
+            options = body.get("options", {})
+            robot_worker.submit("run_fixed_sequence", options)
+            self.write(json.dumps({"success": True}))
+
+        elif action == "step_fixed_sequence":
+            with state.lock:
+                is_waiting = (state.status == "waiting_step")
+            if is_waiting:
+                robot_worker.step_fixed_motion()
+            else:
+                options = body.get("options", {})
+                options["mode"] = "step"
+                robot_worker.submit("run_fixed_sequence", options)
+            self.write(json.dumps({"success": True}))
+
+        elif action == "validate_fixed_sequence":
+            wps = body.get("waypoints")
+            res = robot_worker.validate_fixed_sequence_feasibility(wps)
+            self.write(json.dumps({"success": True, "result": res}))
+
+        elif action == "capture_current_pose":
+            pose_data = _get_live_arm_pose(state)
+            self.write(json.dumps({"success": True, "pose": pose_data.get("cartesian", {})}))
 
         elif action == "macro_center":
             tube_id = body.get("tube_id")
@@ -2567,6 +2882,7 @@ class WaypointsApiHandler(tornado.web.RequestHandler):
             data = {
                 "approach": state.approach_waypoints,
                 "retreat": state.retreat_waypoints,
+                "fixed_sequence": state.fixed_waypoints,
                 "waypoints_file": state.waypoints_cfg_path.name,
                 "waypoints_file_path": str(state.waypoints_cfg_path),
             }
@@ -2590,6 +2906,7 @@ class WaypointsApiHandler(tornado.web.RequestHandler):
                         "success": True,
                         "approach": state.approach_waypoints,
                         "retreat": state.retreat_waypoints,
+                        "fixed_sequence": state.fixed_waypoints,
                         "file": state.waypoints_cfg_path.name,
                     }))
                     return
@@ -2598,6 +2915,8 @@ class WaypointsApiHandler(tornado.web.RequestHandler):
                     state.approach_waypoints = copy.deepcopy(body["approach"])
                 if "retreat" in body and isinstance(body["retreat"], list):
                     state.retreat_waypoints = copy.deepcopy(body["retreat"])
+                if "fixed_sequence" in body and isinstance(body["fixed_sequence"], list):
+                    state.fixed_waypoints = copy.deepcopy(body["fixed_sequence"])
 
                 save_disk = body.get("save_to_disk", True)
                 if save_disk:
@@ -4526,6 +4845,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
     <div class="nav-tabs">
       <button class="tab-btn active" onclick="switchTab('station')">Visual Grasping</button>
+      <button class="tab-btn" onclick="switchTab('fixed-motion')">Fixed Motion</button>
       <button class="tab-btn" onclick="switchTab('waypoints')">Waypoints Editor</button>
       <button class="tab-btn" onclick="switchTab('teach')">Teach &amp; Record</button>
       <button class="tab-btn" onclick="switchTab('camera-calib')">Camera Calibration</button>
@@ -4667,6 +4987,181 @@ INDEX_HTML = """<!DOCTYPE html>
             <!-- Console Box -->
             <div id="console-log" class="console-box"></div>
           </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- TAB: FIXED MOTION (NON-VISION CARTESIAN SEQUENTIAL RUNNER) -->
+    <div id="tab-fixed-motion" class="tab-content">
+      <div class="card">
+        <div class="card-title">
+          <span>FIXED MOTION SEQUENTIAL RUNNER (NON-VISION CARTESIAN IK)</span>
+          <div style="display: flex; gap: 8px;">
+            <button class="btn-sm" style="background:var(--card-bg-elevated); color:var(--text); border:1px solid var(--card-border);" onclick="loadFixedWaypoints()">Reload</button>
+            <button class="btn-sm" style="background:var(--primary); color:#fff; border:1px solid rgba(255,255,255,0.15);" onclick="saveWaypointsToDisk()">Save to waypoints.yaml</button>
+          </div>
+        </div>
+
+        <div style="background: var(--surface-inset); border: 1px solid var(--card-border-subtle); border-radius: var(--radius-sm); padding: 10px 14px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+          <div>
+            <span style="font-weight: 600; color: var(--text-muted); font-size: 0.82rem;">Sequence Pipeline:</span>
+            <span style="font-family: var(--font-mono); color: var(--cyan); margin-left: 6px; font-size: 0.84rem;">Pure Cartesian IK (Base Frame)</span>
+            <span style="margin-left: 14px; font-weight: 600; color: var(--text-muted); font-size: 0.82rem;">Total Duration:</span>
+            <span style="font-family: var(--font-mono); color: #a78bfa; margin-left: 6px; font-size: 0.84rem;" id="fixed-total-duration">0.0s</span>
+          </div>
+          <div style="font-size: 0.78rem; color: var(--text-faint);">
+            Zero computer vision / camera dependencies. Deterministic via-points executed strictly in sequence.
+          </div>
+        </div>
+
+        <!-- TWO COLUMN GRID: LEFT = SEQUENCE EDITOR & ADD FORM, RIGHT = EXECUTION CONTROL & TELEMETRY -->
+        <div class="wp-editor-grid">
+          
+          <!-- Column 1: Cartesian Sequence Waypoints List & Add Form -->
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title" style="color: var(--cyan);">
+              <span>CARTESIAN WAYPOINTS SEQUENCE</span>
+              <span id="fixed-wps-count" style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums;">0 waypoints</span>
+            </div>
+            
+            <div id="fixed-wps-list" class="wps-table-container"
+                 ondragover="handleFixedWpContainerDragOver(event)"
+                 ondragleave="handleFixedWpContainerDragLeave(event)"
+                 ondrop="handleFixedWpContainerDrop(event)"></div>
+
+            <!-- Form to add a Fixed Cartesian Waypoint -->
+            <div class="wp-form-box">
+              <div class="wp-form-title" style="display:flex; justify-content:space-between; align-items:center;">
+                <span>+ Add Cartesian Waypoint</span>
+                <button type="button" class="btn-sm" style="background:rgba(56, 189, 248, 0.15); border:1px solid rgba(56, 189, 248, 0.35); color:#38bdf8; font-size:0.75rem; padding:3px 8px;" onclick="captureCurrentPoseToFixedForm()" title="Query current arm TCP pose and fill coordinates">Capture Arm Pose</button>
+              </div>
+
+              <!-- Cartesian XYZ (m) -->
+              <div style="margin-top: 8px;">
+                <label style="font-size: 0.74rem; color: var(--text-muted); font-weight: 600;">Position (Meters):</label>
+                <div class="wp-form-grid" style="grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 3px;">
+                  <div><span style="font-size:0.7rem; color:var(--text-faint);">X:</span> <input type="number" id="fixed-wp-x" step="0.005" value="0.350" placeholder="X (m)" class="form-input"></div>
+                  <div><span style="font-size:0.7rem; color:var(--text-faint);">Y:</span> <input type="number" id="fixed-wp-y" step="0.005" value="0.000" placeholder="Y (m)" class="form-input"></div>
+                  <div><span style="font-size:0.7rem; color:var(--text-faint);">Z:</span> <input type="number" id="fixed-wp-z" step="0.005" value="0.280" placeholder="Z (m)" class="form-input"></div>
+                </div>
+              </div>
+
+              <!-- Orientation Roll, Pitch, Yaw (rad) -->
+              <div style="margin-top: 8px;">
+                <label style="font-size: 0.74rem; color: var(--text-muted); font-weight: 600;">Orientation (Radians):</label>
+                <div class="wp-form-grid" style="grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 3px;">
+                  <div><span style="font-size:0.7rem; color:var(--text-faint);">Roll:</span> <input type="number" id="fixed-wp-roll" step="0.05" value="0.00" placeholder="Roll" class="form-input"></div>
+                  <div><span style="font-size:0.7rem; color:var(--text-faint);">Pitch:</span> <input type="number" id="fixed-wp-pitch" step="0.05" value="0.70" placeholder="Pitch" class="form-input"></div>
+                  <div><span style="font-size:0.7rem; color:var(--text-faint);">Yaw:</span> <input type="number" id="fixed-wp-yaw" step="0.05" value="0.00" placeholder="Yaw" class="form-input"></div>
+                </div>
+              </div>
+
+              <!-- Duration & Gripper Action -->
+              <div class="wp-form-grid" style="grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; align-items:flex-end;">
+                <div>
+                  <label style="font-size: 0.74rem; color: var(--text-muted); font-weight: 600;">Duration (s):</label>
+                  <input type="number" id="fixed-wp-dur" step="0.1" value="2.0" min="0.2" class="form-input" style="margin-top: 3px;">
+                </div>
+                <div>
+                  <label style="font-size: 0.74rem; color: var(--text-muted); font-weight: 600;">Gripper:</label>
+                  <select id="fixed-wp-grip" class="form-input" style="margin-top: 3px;" onchange="toggleFixedWpForceField()">
+                    <option value="">None</option>
+                    <option value="open">Open (Ready Width)</option>
+                    <option value="close">Close (Force Controlled)</option>
+                  </select>
+                </div>
+                <div id="fixed-wp-force-box" style="display:none;">
+                  <label style="font-size: 0.74rem; color: var(--text-muted); font-weight: 600;">Force (Nm):</label>
+                  <input type="number" id="fixed-wp-force" step="0.1" value="1.2" min="0.1" max="2.0" class="form-input" style="margin-top: 3px;">
+                </div>
+              </div>
+
+              <div style="margin-top: 12px; display: flex; gap: 8px; justify-content: flex-end;">
+                <button type="button" class="btn-sm btn-primary" onclick="addFixedWaypoint()">+ Add to Sequence</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Column 2: Execution Control Deck & Telemetry -->
+          <div class="card" style="margin-bottom: 0; display:flex; flex-direction:column; gap:14px;">
+            <div class="card-title" style="color: #a78bfa;">
+              <span>EXECUTION CONTROL DECK</span>
+              <span id="fixed-motion-status-badge" class="status-badge" style="background:rgba(255,255,255,0.08); color:var(--text-muted);">IDLE</span>
+            </div>
+
+            <!-- Execution Mode Selection -->
+            <div style="background:var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius:var(--radius-sm); padding:12px;">
+              <label style="font-size:0.76rem; color:var(--text-muted); font-weight:600; text-transform:uppercase; letter-spacing:0.5px; display:block; margin-bottom:8px;">Execution Mode:</label>
+              <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:8px;">
+                <label style="display:flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+                  <input type="radio" name="fixed-mode" value="single" checked onchange="updateFixedModeSelection()"> Single Pass (WP 1 -> N)
+                </label>
+                <label style="display:flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+                  <input type="radio" name="fixed-mode" value="repeat" onchange="updateFixedModeSelection()"> Repeat Cycles
+                </label>
+                <label style="display:flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+                  <input type="radio" name="fixed-mode" value="loop" onchange="updateFixedModeSelection()"> Continuous Loop
+                </label>
+                <label style="display:flex; align-items:center; gap:6px; font-size:0.82rem; cursor:pointer;">
+                  <input type="radio" name="fixed-mode" value="step" onchange="updateFixedModeSelection()"> Step-by-Step
+                </label>
+              </div>
+
+              <!-- Options for Repeat Cycles -->
+              <div id="fixed-repeat-options" style="display:none; margin-top:10px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.06); grid-template-columns:1fr 1fr; gap:10px;">
+                <div>
+                  <label style="font-size:0.72rem; color:var(--text-muted);">Repeat Count:</label>
+                  <input type="number" id="fixed-repeat-count" value="3" min="1" max="1000" class="form-input" style="margin-top:2px;">
+                </div>
+                <div>
+                  <label style="font-size:0.72rem; color:var(--text-muted);">Inter-Cycle Delay (s):</label>
+                  <input type="number" id="fixed-inter-cycle-delay" value="1.0" step="0.5" min="0.0" class="form-input" style="margin-top:2px;">
+                </div>
+              </div>
+            </div>
+
+            <!-- Action Buttons Deck -->
+            <div style="display:flex; flex-direction:column; gap:8px;">
+              <button id="btn-start-fixed" class="btn" style="background:#10b981; color:#fff; font-weight:600; padding:12px; font-size:0.92rem; border-radius:var(--radius-sm); box-shadow:0 2px 10px rgba(16,185,129,0.3);" onclick="startFixedSequence()">
+                START FIXED SEQUENCE
+              </button>
+              
+              <button id="btn-step-fixed" class="btn" style="display:none; background:#0284c7; color:#fff; font-weight:600; padding:10px; font-size:0.86rem; border-radius:var(--radius-sm);" onclick="stepFixedSequence()">
+                STEP NEXT WAYPOINT
+              </button>
+
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                <button type="button" class="btn" style="background:var(--card-bg-elevated); color:#38bdf8; border:1px solid rgba(56,189,248,0.3); font-size:0.82rem; padding:8px;" onclick="validateFixedSequenceIK()">
+                  Validate Reachability (IK)
+                </button>
+                <button type="button" class="btn" style="background:rgba(239,68,68,0.15); color:#ef4444; border:1px solid rgba(239,68,68,0.4); font-size:0.82rem; font-weight:700; padding:8px;" onclick="triggerEmergencyStop()">
+                  EMERGENCY STOP
+                </button>
+              </div>
+            </div>
+
+            <!-- Live Status & Step Detail Card -->
+            <div style="background:var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius:var(--radius-sm); padding:12px; flex:1;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <span style="font-size:0.75rem; color:var(--text-muted); font-weight:600; text-transform:uppercase;">Sequence Telemetry:</span>
+                <span id="fixed-telemetry-state" style="font-family:var(--font-mono); font-size:0.75rem; color:var(--cyan);">IDLE</span>
+              </div>
+              <div id="fixed-status-detail-text" style="font-family:var(--font-mono); font-size:0.82rem; color:var(--text); min-height:2.4em; word-break:break-word;">
+                Fixed Motion: Ready. Select execution mode and press Start.
+              </div>
+
+              <!-- Progress bar -->
+              <div style="background:rgba(255,255,255,0.06); height:6px; border-radius:3px; margin-top:10px; overflow:hidden;">
+                <div id="fixed-progress-bar" style="width:0%; height:100%; background:linear-gradient(90deg, #38bdf8, #10b981); transition:width 0.3s ease;"></div>
+              </div>
+            </div>
+
+            <!-- IK Feasibility Results Box -->
+            <div id="fixed-ik-report-box" style="display:none; background:rgba(0,0,0,0.3); border:1px solid rgba(255,255,255,0.08); border-radius:var(--radius-sm); padding:10px; font-size:0.78rem;"></div>
+
+          </div>
+
         </div>
 
       </div>
@@ -5588,7 +6083,9 @@ INDEX_HTML = """<!DOCTYPE html>
         body: JSON.stringify({ tab: tabId })
       }).catch(() => {});
 
-      if (tabId === 'waypoints') {
+      if (tabId === 'fixed-motion') {
+        loadFixedWaypoints();
+      } else if (tabId === 'waypoints') {
         loadWaypoints();
       } else if (tabId === 'config') {
         loadConfiguration();
@@ -6012,6 +6509,49 @@ INDEX_HTML = """<!DOCTYPE html>
         const appCnt = data.approach_count !== undefined ? data.approach_count : currentApproachWps.length;
         const retCnt = data.retreat_count !== undefined ? data.retreat_count : currentRetreatWps.length;
         updateWaypointsBadge(appCnt, retCnt);
+
+        // Update Fixed Motion Telemetry
+        const fixedDetailEl = document.getElementById('fixed-status-detail-text');
+        const fixedBadgeEl = document.getElementById('fixed-motion-status-badge');
+        const fixedTelemEl = document.getElementById('fixed-telemetry-state');
+        const fixedStepBtn = document.getElementById('btn-step-fixed');
+        const fixedStartBtn = document.getElementById('btn-start-fixed');
+
+        if (fixedDetailEl && data.status_detail) {
+          if (data.status_detail.startsWith('Fixed Motion') || data.status_detail.startsWith('Step Mode') || data.status_detail.startsWith('Emergency Stop')) {
+            fixedDetailEl.innerText = data.status_detail;
+          }
+        }
+        if (fixedBadgeEl) {
+          if (data.status === 'executing') {
+            fixedBadgeEl.innerText = 'EXECUTING';
+            fixedBadgeEl.className = 'status-badge status-live';
+          } else if (data.status === 'waiting_step') {
+            fixedBadgeEl.innerText = 'WAITING STEP';
+            fixedBadgeEl.className = 'status-badge status-paused';
+          } else if (data.status === 'paused') {
+            fixedBadgeEl.innerText = 'PAUSED';
+            fixedBadgeEl.className = 'status-badge status-paused';
+          } else {
+            fixedBadgeEl.innerText = 'IDLE';
+            fixedBadgeEl.className = 'status-badge';
+          }
+        }
+        if (fixedTelemEl && data.status) {
+          fixedTelemEl.innerText = data.status.toUpperCase();
+        }
+        if (fixedStepBtn) {
+          if (data.status === 'waiting_step') {
+            fixedStepBtn.classList.add('active');
+            fixedStepBtn.style.animation = 'pulse 1.2s infinite';
+          } else {
+            fixedStepBtn.classList.remove('active');
+            fixedStepBtn.style.animation = 'none';
+          }
+        }
+        if (fixedStartBtn) {
+          fixedStartBtn.disabled = (data.status === 'executing' || !data.robot_enabled);
+        }
 
         // Render Console Logs
         renderLogs(data.logs || []);
@@ -6844,7 +7384,10 @@ INDEX_HTML = """<!DOCTYPE html>
                   <div style="font-size:0.75rem; color:var(--text-muted);">${rpyText} | ${durText}${gripText}${pauseText}</div>
                 </div>
               </div>
-              <button class="queue-item-remove" onclick="removeWaypoint('${type}', ${idx}, event)" title="Remove waypoint">X</button>
+              <div style="display:flex; align-items:center; gap:4px;">
+                <button type="button" class="btn-sm" style="background:rgba(14, 165, 233, 0.15); border:1px solid rgba(14, 165, 233, 0.35); color:#38bdf8; font-size:0.72rem; padding:2px 6px; cursor:pointer;" onclick="copyWaypointToFixed('${type}', ${idx}, event)" title="Copy to Fixed Motion Sequence">+ Fixed</button>
+                <button class="queue-item-remove" onclick="removeWaypoint('${type}', ${idx}, event)" title="Remove waypoint">X</button>
+              </div>
             </div>
           `;
         }
@@ -7040,6 +7583,357 @@ INDEX_HTML = """<!DOCTYPE html>
       } catch (err) {
         alert("Failed to save waypoints: " + err);
       }
+    }
+
+    // ==========================================
+    // FIXED MOTION SEQUENTIAL RUNNER (NON-VISION)
+    // ==========================================
+    let currentFixedWps = [];
+    let fixedDragIndex = null;
+
+    function toggleFixedWpForceField() {
+      const gripEl = document.getElementById('fixed-wp-grip');
+      const forceBox = document.getElementById('fixed-wp-force-box');
+      if (gripEl && forceBox) {
+        forceBox.style.display = (gripEl.value === 'close') ? 'block' : 'none';
+      }
+    }
+
+    function updateFixedModeSelection() {
+      const selected = document.querySelector('input[name="fixed-mode"]:checked');
+      const mode = selected ? selected.value : 'single';
+      const repeatOpts = document.getElementById('fixed-repeat-options');
+      const stepBtn = document.getElementById('btn-step-fixed');
+      const startBtn = document.getElementById('btn-start-fixed');
+
+      if (repeatOpts) repeatOpts.style.display = (mode === 'repeat') ? 'grid' : 'none';
+      if (stepBtn) stepBtn.style.display = (mode === 'step') ? 'block' : 'none';
+      if (startBtn) {
+        if (mode === 'step') {
+          startBtn.innerText = 'START STEP MODE (INIT)';
+        } else {
+          startBtn.innerText = 'START FIXED SEQUENCE';
+        }
+      }
+    }
+
+    function updateFixedTotalDuration() {
+      const totalSec = currentFixedWps.reduce((sum, wp) => sum + (parseFloat(wp.duration) || 2.0), 0);
+      const totalEl = document.getElementById('fixed-total-duration');
+      if (totalEl) totalEl.innerText = `${totalSec.toFixed(1)}s`;
+      const countEl = document.getElementById('fixed-wps-count');
+      if (countEl) countEl.innerText = `${currentFixedWps.length} waypoint${currentFixedWps.length === 1 ? '' : 's'}`;
+    }
+
+    async function loadFixedWaypoints() {
+      try {
+        const res = await fetch('/api/waypoints');
+        const data = await res.json();
+        currentFixedWps = data.fixed_sequence || [];
+        renderFixedWaypointsList();
+        updateFixedTotalDuration();
+      } catch (err) {
+        console.error("Failed to load fixed waypoints", err);
+      }
+    }
+
+    async function syncFixedWaypoints(saveToDisk = true) {
+      try {
+        await fetch('/api/waypoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fixed_sequence: currentFixedWps,
+            save_to_disk: saveToDisk,
+          })
+        });
+      } catch (err) {
+        console.error("Failed to sync fixed waypoints", err);
+      }
+    }
+
+    function renderFixedWaypointsList() {
+      const container = document.getElementById('fixed-wps-list');
+      if (!container) return;
+
+      if (!currentFixedWps || currentFixedWps.length === 0) {
+        container.innerHTML = `<div style="text-align:center; padding:24px; color:var(--text-faint); font-size:0.84rem;">No waypoints in fixed sequence. Add waypoints below or copy from Waypoints Editor.</div>`;
+        return;
+      }
+
+      let html = '';
+      currentFixedWps.forEach((wp, idx) => {
+        const x = wp.x !== undefined ? parseFloat(wp.x).toFixed(3) : '0.350';
+        const y = wp.y !== undefined ? parseFloat(wp.y).toFixed(3) : '0.000';
+        const z = wp.z !== undefined ? parseFloat(wp.z).toFixed(3) : '0.280';
+        const roll = wp.roll !== undefined ? parseFloat(wp.roll).toFixed(2) : '0.00';
+        const pitch = wp.pitch !== undefined ? parseFloat(wp.pitch).toFixed(2) : '0.70';
+        const yaw = wp.yaw !== undefined ? parseFloat(wp.yaw).toFixed(2) : '0.00';
+        const dur = wp.duration !== undefined ? parseFloat(wp.duration).toFixed(1) : '2.0';
+
+        let gripBadge = '<span class="wp-badge" style="background:rgba(255,255,255,0.06); color:var(--text-faint);">No Grip</span>';
+        if (wp.gripper === 'open') {
+          gripBadge = '<span class="wp-badge" style="background:rgba(56, 189, 248, 0.15); color:#38bdf8;">Open</span>';
+        } else if (wp.gripper === 'close') {
+          const force = wp.gripper_force ? `${wp.gripper_force} Nm` : 'Force';
+          gripBadge = `<span class="wp-badge" style="background:rgba(234, 179, 8, 0.15); color:#eab308;">Close (${force})</span>`;
+        }
+
+        html += `
+          <div class="wp-item-row" draggable="true"
+               ondragstart="handleFixedWpDragStart(event, ${idx})"
+               ondragover="handleFixedWpDragOver(event, ${idx})"
+               ondrop="handleFixedWpDrop(event, ${idx})"
+               ondragend="handleFixedWpDragEnd(event)"
+               title="Drag to reorder waypoint #${idx + 1}">
+            <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
+              <span class="wp-drag-handle" title="Hold and drag up/down to reorder" onclick="event.stopPropagation()">:::</span>
+              <div class="wp-item-desc" style="flex:1; min-width:0;">
+                <div><strong>#${idx + 1}</strong> <span class="wp-badge" style="background:rgba(10, 132, 255, 0.15); color:#38bdf8;">Cartesian</span> <span style="font-family:monospace; color:#38bdf8;">(${x}, ${y}, ${z})</span></div>
+                <div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">
+                  RPY: (${roll}, ${pitch}, ${yaw}) | <span class="wp-badge" style="background:rgba(167, 139, 250, 0.15); color:#a78bfa;">${dur}s</span> ${gripBadge}
+                </div>
+              </div>
+            </div>
+            <button class="queue-item-remove" onclick="removeFixedWaypoint(${idx}, event)" title="Remove waypoint">X</button>
+          </div>
+        `;
+      });
+
+      container.innerHTML = html;
+    }
+
+    function handleFixedWpDragStart(event, idx) {
+      fixedDragIndex = idx;
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', JSON.stringify({ index: idx }));
+      const target = event.currentTarget;
+      setTimeout(() => { if (target) target.classList.add('dragging'); }, 0);
+    }
+
+    function handleFixedWpDragOver(event, idx) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+    }
+
+    async function handleFixedWpDrop(event, targetIdx) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (fixedDragIndex === null || fixedDragIndex === targetIdx) return;
+      const [item] = currentFixedWps.splice(fixedDragIndex, 1);
+      currentFixedWps.splice(targetIdx, 0, item);
+      fixedDragIndex = null;
+      renderFixedWaypointsList();
+      updateFixedTotalDuration();
+      await syncFixedWaypoints(true);
+      showToast(`Waypoint reordered to position #${targetIdx + 1}!`);
+    }
+
+    function handleFixedWpDragEnd(event) {
+      fixedDragIndex = null;
+      document.querySelectorAll('#fixed-wps-list .wp-item-row').forEach(row => row.classList.remove('dragging'));
+    }
+
+    function handleFixedWpContainerDragOver(event) {
+      event.preventDefault();
+    }
+    function handleFixedWpContainerDragLeave(event) {}
+    function handleFixedWpContainerDrop(event) {
+      event.preventDefault();
+    }
+
+    async function addFixedWaypoint() {
+      const x = parseFloat(document.getElementById('fixed-wp-x').value) || 0.35;
+      const y = parseFloat(document.getElementById('fixed-wp-y').value) || 0.0;
+      const z = parseFloat(document.getElementById('fixed-wp-z').value) || 0.28;
+      const roll = parseFloat(document.getElementById('fixed-wp-roll').value) || 0.0;
+      const pitch = parseFloat(document.getElementById('fixed-wp-pitch').value) || 0.70;
+      const yaw = parseFloat(document.getElementById('fixed-wp-yaw').value) || 0.0;
+      const dur = Math.max(0.1, parseFloat(document.getElementById('fixed-wp-dur').value) || 2.0);
+      const grip = document.getElementById('fixed-wp-grip').value || null;
+      const forceVal = parseFloat(document.getElementById('fixed-wp-force').value) || 1.2;
+
+      const wp = {
+        x: Math.round(x * 1000) / 1000,
+        y: Math.round(y * 1000) / 1000,
+        z: Math.max(0.01, Math.round(z * 1000) / 1000),
+        roll: Math.round(roll * 100) / 100,
+        pitch: Math.round(pitch * 100) / 100,
+        yaw: Math.round(yaw * 100) / 100,
+        duration: dur,
+        gripper: grip,
+        gripper_force: (grip === 'close') ? forceVal : null,
+      };
+
+      currentFixedWps.push(wp);
+      await syncFixedWaypoints(true);
+      renderFixedWaypointsList();
+      updateFixedTotalDuration();
+      showToast(`Added Cartesian Waypoint #${currentFixedWps.length} to sequence!`);
+    }
+
+    async function removeFixedWaypoint(idx, evt) {
+      if (evt) evt.stopPropagation();
+      currentFixedWps.splice(idx, 1);
+      await syncFixedWaypoints(true);
+      renderFixedWaypointsList();
+      updateFixedTotalDuration();
+      showToast(`Waypoint #${idx + 1} removed.`);
+    }
+
+    async function captureCurrentPoseToFixedForm() {
+      try {
+        const res = await fetch('/api/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'capture_current_pose' })
+        });
+        const data = await res.json();
+        if (data.success && data.pose) {
+          const p = data.pose;
+          if (p.x !== undefined) document.getElementById('fixed-wp-x').value = p.x;
+          if (p.y !== undefined) document.getElementById('fixed-wp-y').value = p.y;
+          if (p.z !== undefined) document.getElementById('fixed-wp-z').value = Math.max(0.01, p.z);
+          if (p.roll !== undefined) document.getElementById('fixed-wp-roll').value = p.roll;
+          if (p.pitch !== undefined) document.getElementById('fixed-wp-pitch').value = p.pitch;
+          if (p.yaw !== undefined) document.getElementById('fixed-wp-yaw').value = p.yaw;
+          showToast(`Captured arm pose: (${p.x}, ${p.y}, ${p.z})`);
+        } else {
+          showToast("Failed to capture pose: " + (data.error || "Unknown"));
+        }
+      } catch (err) {
+        showToast("Error capturing pose: " + err);
+      }
+    }
+
+    async function validateFixedSequenceIK() {
+      const reportBox = document.getElementById('fixed-ik-report-box');
+      if (!reportBox) return;
+      reportBox.style.display = 'block';
+      reportBox.innerHTML = '<span style="color:var(--text-muted);">Validating reachability and table boundary limits via Pinocchio IK...</span>';
+
+      try {
+        const res = await fetch('/api/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'validate_fixed_sequence',
+            waypoints: currentFixedWps,
+          })
+        });
+        const data = await res.json();
+        if (data.success && data.result) {
+          const r = data.result;
+          if (r.all_valid) {
+            reportBox.innerHTML = `
+              <div style="color:#10b981; font-weight:600; display:flex; align-items:center; gap:6px;">
+                <span>All ${r.count} waypoints are reachable &amp; clear table boundary (Z &ge; 0.010m).</span>
+              </div>
+            `;
+          } else {
+            let errs = '';
+            (r.details || []).forEach(d => {
+              if (d.error) {
+                errs += `<li style="color:#ef4444; margin-top:2px;">WP #${d.index}: ${d.error}</li>`;
+              }
+            });
+            reportBox.innerHTML = `
+              <div style="color:#f59e0b; font-weight:600;">Validation Warnings Detected:</div>
+              <ul style="margin:4px 0 0 16px; padding:0;">${errs}</ul>
+            `;
+          }
+        }
+      } catch (err) {
+        reportBox.innerHTML = `<span style="color:#ef4444;">Validation failed: ${err}</span>`;
+      }
+    }
+
+    async function startFixedSequence() {
+      const mode = document.querySelector('input[name="fixed-mode"]:checked')?.value || 'single';
+      const repeatCount = parseInt(document.getElementById('fixed-repeat-count')?.value || '1', 10);
+      const delay = parseFloat(document.getElementById('fixed-inter-cycle-delay')?.value || '1.0');
+
+      try {
+        const res = await fetch('/api/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'run_fixed_sequence',
+            options: {
+              mode: mode,
+              repeat_count: repeatCount,
+              inter_cycle_delay_s: delay,
+            }
+          })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Started Fixed Motion Sequence (${mode.toUpperCase()} mode)!`);
+        } else {
+          showToast("Failed to start: " + (data.error || "Unknown"));
+        }
+      } catch (err) {
+        showToast("Error starting sequence: " + err);
+      }
+    }
+
+    async function stepFixedSequence() {
+      try {
+        const res = await fetch('/api/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'step_fixed_sequence' })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast("Stepping next waypoint...");
+        } else {
+          showToast("Failed to step: " + (data.error || "Unknown"));
+        }
+      } catch (err) {
+        showToast("Error stepping sequence: " + err);
+      }
+    }
+
+    async function copyWaypointToFixed(type, idx, evt) {
+      if (evt) evt.stopPropagation();
+      const list = type === 'approach' ? currentApproachWps : currentRetreatWps;
+      if (!list || !list[idx]) return;
+      const wp = list[idx];
+      let x = 0.35, y = 0.0, z = 0.28, roll = 0.0, pitch = 0.70, yaw = 0.0;
+      if ('x' in wp || 'y' in wp || 'z' in wp) {
+        x = wp.x !== undefined ? parseFloat(wp.x) : 0.35;
+        y = wp.y !== undefined ? parseFloat(wp.y) : 0.0;
+        z = wp.z !== undefined ? parseFloat(wp.z) : 0.28;
+      } else if ('dx' in wp || 'dy' in wp || 'dz' in wp) {
+        x = 0.35 + (parseFloat(wp.dx) || 0.0);
+        y = 0.0 + (parseFloat(wp.dy) || 0.0);
+        z = 0.14 + (parseFloat(wp.dz) || 0.0);
+      }
+      if ('roll' in wp) roll = parseFloat(wp.roll) || 0.0;
+      if ('pitch' in wp) pitch = parseFloat(wp.pitch) || 0.0;
+      if ('yaw' in wp) yaw = parseFloat(wp.yaw) || 0.0;
+
+      const dur = wp.duration !== undefined ? Math.max(0.2, parseFloat(wp.duration)) : 2.0;
+      const grip = wp.gripper || null;
+
+      const newFixedWp = {
+        x: Math.round(x * 1000) / 1000,
+        y: Math.round(y * 1000) / 1000,
+        z: Math.max(0.01, Math.round(z * 1000) / 1000),
+        roll: Math.round(roll * 100) / 100,
+        pitch: Math.round(pitch * 100) / 100,
+        yaw: Math.round(yaw * 100) / 100,
+        duration: dur,
+        gripper: grip,
+        gripper_force: grip === 'close' ? 1.2 : null,
+      };
+
+      currentFixedWps.push(newFixedWp);
+      await syncFixedWaypoints(true);
+      renderFixedWaypointsList();
+      updateFixedTotalDuration();
+      showToast(`Copied ${type.toUpperCase()} WP #${idx + 1} to Fixed Motion Sequence!`);
     }
 
     function parseNum(id, fallback) {

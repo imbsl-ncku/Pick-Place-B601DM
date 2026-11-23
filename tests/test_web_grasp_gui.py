@@ -279,9 +279,10 @@ class TestWebGraspGuiLogic(unittest.TestCase):
         self.assertFalse(self.state.robot_enabled)
         self.assertFalse(worker.abort_event.is_set())
         self.assertEqual(call_order, ["open_gripper(0.055)", "safe_home", "disable_all"])
-        self.assertTrue(any("Step 1/3: Execution stopped immediately" in log["text"] for log in self.state.logs))
-        self.assertTrue(any("Step 2/3: Opening gripper to Ready Open Width" in log["text"] for log in self.state.logs))
-        self.assertTrue(any("Step 3/3: Disabling robot motors" in log["text"] for log in self.state.logs))
+        self.assertTrue(any("Step 1/4: Execution stopped immediately" in log["text"] for log in self.state.logs))
+        self.assertTrue(any("Step 2/4: Freezing at current position for 3 seconds" in log["text"] for log in self.state.logs))
+        self.assertTrue(any("Step 3/4: Opening gripper to Ready Open Width" in log["text"] for log in self.state.logs))
+        self.assertTrue(any("Step 4/4: Disabling robot motors" in log["text"] for log in self.state.logs))
 
     def test_trigger_emergency_stop_aborts_active_execution(self) -> None:
         """trigger_emergency_stop sets abort_event, clears queues, signals controller and enqueues emergency_stop."""
@@ -357,6 +358,120 @@ class TestWebGraspGuiLogic(unittest.TestCase):
         worker._execute_queue()
         expected_log = "target=(0.350, 0.050, 0.135) [z_offset=-3.5cm]"
         self.assertTrue(any(expected_log in log["text"] for log in self.state.logs))
+
+    def test_emergency_stop_freeze_and_safe_home_without_config_lookup(self) -> None:
+        """Emergency Stop freezes at current position for 3s, then returns to Safe Home (ctrl.safe_home()), not ready_pose."""
+        worker = RobotWorker(self.state)
+        mock_ctrl = Mock(safe_home=Mock(), move_to_traj=Mock(), _running=True)
+        mock_driver = Mock(open_gripper=Mock())
+        mock_arm = Mock(disable_all=Mock())
+        self.state.controller = mock_ctrl
+        self.state.grasp_driver = mock_driver
+        self.state.arm = mock_arm
+        self.state.dry_run = False
+        self.state.robot_enabled = True
+
+        worker._execute_emergency_stop()
+
+        # Must call ctrl.safe_home(), and must NEVER call move_to_traj for ready_pose
+        mock_ctrl.safe_home.assert_called_once()
+        mock_ctrl.move_to_traj.assert_not_called()
+        mock_arm.disable_all.assert_called_once()
+        self.assertFalse(self.state.robot_enabled)
+        self.assertTrue(any("Arm returned to Safe Home" in log["text"] for log in self.state.logs))
+
+    def test_fixed_sequence_force_controlled_gripper(self) -> None:
+        """Fixed sequence waypoint with gripper='close' invokes compliant force control grasp(force=...)."""
+        worker = RobotWorker(self.state)
+        mock_ctrl = Mock(move_to_traj=Mock(return_value=True), _running=True)
+        mock_driver = Mock(grasp=Mock(), open_gripper=Mock())
+        self.state.controller = mock_ctrl
+        self.state.grasp_driver = mock_driver
+        self.state.dry_run = False
+        self.state.robot_enabled = True
+
+        self.state.fixed_waypoints = [
+            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.1, "gripper": "close", "gripper_force": 1.5},
+            {"x": 0.35, "y": 0.0, "z": 0.28, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.1, "gripper": "open", "gripper_force": None},
+        ]
+
+        worker._execute_fixed_sequence({"mode": "single"})
+
+        mock_driver.grasp.assert_called_once_with(force=1.5)
+        mock_driver.open_gripper.assert_called_once()
+        self.assertEqual(mock_ctrl.move_to_traj.call_count, 2)
+        self.assertIn("Completed successfully", self.state.status_detail)
+
+    def test_fixed_sequence_step_mode_telemetry(self) -> None:
+        """Step mode correctly updates status_detail and waits for fixed_step_event."""
+        worker = RobotWorker(self.state)
+        mock_ctrl = Mock(move_to_traj=Mock(return_value=True), _running=True)
+        mock_driver = Mock(grasp=Mock(), open_gripper=Mock())
+        self.state.controller = mock_ctrl
+        self.state.grasp_driver = mock_driver
+        self.state.dry_run = False
+        self.state.robot_enabled = True
+
+        self.state.fixed_waypoints = [
+            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.05, "gripper": None},
+        ]
+
+        # Trigger step event in separate thread after a short delay
+        def trigger_step():
+            time.sleep(0.05)
+            self.state.fixed_step_event.set()
+
+        threading.Thread(target=trigger_step, daemon=True).start()
+        worker._execute_fixed_sequence({"mode": "step"})
+
+        self.assertIn("Completed successfully", self.state.status_detail)
+
+    def test_fixed_sequence_abort_during_inter_cycle_delay(self) -> None:
+        """Emergency Stop interrupts multi-cycle repeat immediately during inter-cycle delay."""
+        worker = RobotWorker(self.state)
+        mock_ctrl = Mock(move_to_traj=Mock(return_value=True), _running=True)
+        self.state.controller = mock_ctrl
+        self.state.dry_run = False
+        self.state.robot_enabled = True
+
+        self.state.fixed_waypoints = [
+            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.02, "gripper": None},
+        ]
+
+        # Set abort event during the inter-cycle delay
+        def abort_soon():
+            time.sleep(0.04)
+            worker.abort_event.set()
+
+        threading.Thread(target=abort_soon, daemon=True).start()
+        with self.assertRaises(ExecutionAborted):
+            worker._execute_fixed_sequence({"mode": "repeat", "repeat_count": 5, "inter_cycle_delay_s": 5.0})
+
+    def test_fixed_sequence_table_z_limit_guard(self) -> None:
+        """Waypoint with Z < 0.01m is rejected as unsafe table collision."""
+        worker = RobotWorker(self.state)
+        self.state.dry_run = True
+        self.state.robot_enabled = True
+        self.state.fixed_waypoints = [
+            {"x": 0.35, "y": 0.0, "z": -0.05, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.1},
+        ]
+
+        worker._execute_fixed_sequence({"mode": "single"})
+        self.assertIn("below table limit", self.state.status_detail)
+        self.assertTrue(any("penetrates table boundary" in log["text"] for log in self.state.logs))
+
+    def test_fixed_sequence_feasibility_validation(self) -> None:
+        """validate_fixed_sequence_feasibility correctly identifies safe and unsafe table heights."""
+        worker = RobotWorker(self.state)
+        wps = [
+            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0},
+            {"x": 0.35, "y": 0.0, "z": 0.005, "roll": 0.0, "pitch": 0.70, "yaw": 0.0}, # Too low
+        ]
+        res = worker.validate_fixed_sequence_feasibility(wps)
+        self.assertFalse(res["all_valid"])
+        self.assertTrue(res["details"][0]["z_safe"])
+        self.assertFalse(res["details"][1]["z_safe"])
+        self.assertIn("below table safety limit", res["details"][1]["error"])
 
 
 class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
@@ -509,6 +624,46 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(res_stop.code, 200)
         self.assertTrue(json.loads(res_stop.body.decode("utf-8"))["success"])
 
+    def test_fixed_sequence_api_endpoints(self) -> None:
+        """POST /api/action run_fixed_sequence, validate_fixed_sequence, and capture_current_pose."""
+        # 1. Capture pose
+        res_cap = self.fetch(
+            "/api/action",
+            method="POST",
+            body=json.dumps({"action": "capture_current_pose"}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(res_cap.code, 200)
+        cap_data = json.loads(res_cap.body.decode("utf-8"))
+        self.assertTrue(cap_data["success"])
+        self.assertIn("x", cap_data["pose"])
+
+        # 2. Validate fixed sequence
+        res_val = self.fetch(
+            "/api/action",
+            method="POST",
+            body=json.dumps({
+                "action": "validate_fixed_sequence",
+                "waypoints": [{"x": 0.35, "y": 0.0, "z": 0.28, "roll": 0.0, "pitch": 0.70, "yaw": 0.0}],
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(res_val.code, 200)
+        val_data = json.loads(res_val.body.decode("utf-8"))
+        self.assertTrue(val_data["success"])
+        self.assertTrue(val_data["result"]["all_valid"])
+
+        # 3. Run fixed sequence
+        self.state.robot_enabled = True
+        res_run = self.fetch(
+            "/api/action",
+            method="POST",
+            body=json.dumps({"action": "run_fixed_sequence", "options": {"mode": "single"}}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(res_run.code, 200)
+        self.assertTrue(json.loads(res_run.body.decode("utf-8"))["success"])
+
     def test_action_api_blocked_when_robot_disabled(self) -> None:
         """When robot is disabled, motion executions (grasp, macro_center, safe_home, ready_pose) must be blocked."""
         self.state.robot_enabled = False
@@ -545,6 +700,7 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         data = json.loads(res_get.body.decode("utf-8"))
         self.assertIn("approach", data)
         self.assertIn("retreat", data)
+        self.assertIn("fixed_sequence", data)
         self.assertGreaterEqual(len(data["retreat"]), 2)
         self.assertIn("waypoints_file", data)
         self.assertEqual(data["waypoints_file"], "waypoints.yaml")
