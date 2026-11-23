@@ -3875,6 +3875,46 @@ INDEX_HTML = """<!DOCTYPE html>
     .tab-content { display: none; }
     .tab-content.active { display: block; }
 
+    /* Settings Subtab Navigation */
+    .settings-subtabs-bar {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius-sm);
+      padding: 3px;
+      gap: 4px;
+      align-items: center;
+    }
+    .subtab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      padding: 6px 14px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-weight: 500;
+      font-size: 0.80rem;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .subtab-btn.active {
+      background: var(--card-bg-elevated);
+      color: #38bdf8;
+      border-color: rgba(56, 189, 248, 0.3);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+    .subtab-btn:hover:not(.active) {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.03);
+    }
+    .settings-subpanel {
+      display: none;
+    }
+    .settings-subpanel.active {
+      display: block;
+    }
+
     /* Cards */
     .card {
       background: var(--card-bg);
@@ -4848,9 +4888,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <button class="tab-btn" onclick="switchTab('fixed-motion')">Fixed Motion</button>
       <button class="tab-btn" onclick="switchTab('waypoints')">Waypoints Editor</button>
       <button class="tab-btn" onclick="switchTab('teach')">Teach &amp; Record</button>
-      <button class="tab-btn" onclick="switchTab('camera-calib')">Camera Calibration</button>
-      <button class="tab-btn" onclick="switchTab('handeye-calib')">Hand-Eye Calibration</button>
-      <button class="tab-btn" onclick="switchTab('config')">Robot & Camera Config</button>
+      <button class="tab-btn" onclick="switchTab('settings')">Settings</button>
     </div>
 
     <div class="header-actions">
@@ -5357,144 +5395,6 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- TAB 3: CONFIGURATION -->
-    <div id="tab-config" class="tab-content">
-      <div class="card">
-        <div class="card-title">SYSTEM CONFIGURATION (config/default.yaml)</div>
-        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 16px;">
-          Adjust camera, table plane, hand-eye trims, and ready pose directly. Changes write directly to disk.
-        </p>
-
-        <div class="config-grid">
-          <!-- Camera Settings -->
-          <div class="card" style="margin-bottom: 0;">
-            <div class="card-title">CAMERA & FOCUS</div>
-            <div class="form-group">
-              <label>Camera Index / Path (camera.id)</label>
-              <input type="text" id="cfg-cam-id">
-            </div>
-            <div class="form-group">
-              <label>Fixed Focus Value (camera.focus)</label>
-              <input type="number" id="cfg-cam-focus">
-            </div>
-            <div class="form-group">
-              <label>Autofocus Mode (camera.autofocus)</label>
-              <select id="cfg-cam-autofocus">
-                <option value="false">false (Fixed Focus)</option>
-                <option value="true">true (Autofocus Enabled)</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label>Intrinsics File</label>
-              <input type="text" id="cfg-cam-intrinsics">
-            </div>
-          </div>
-
-          <!-- Grasping Pipeline Settings -->
-          <div class="card" style="margin-bottom: 0;">
-            <div class="card-title">GRASP PLANE & OFFSETS</div>
-            <div class="form-group">
-              <label>Table Z Plane (meters, base frame)</label>
-              <input type="number" step="0.001" id="cfg-table-z">
-            </div>
-            <div class="form-group">
-              <label>Pre-Grasp Offset (meters)</label>
-              <input type="number" step="0.001" id="cfg-pregrasp-offset">
-            </div>
-            <div class="form-group">
-              <label>Insertion Depth (meters, X push)</label>
-              <input type="number" step="0.001" id="cfg-insertion-depth">
-            </div>
-            <div class="form-group">
-              <label>Grasp Z Offset / Depth (meters, vertical plunge)</label>
-              <input type="number" step="0.001" id="cfg-grasp-z-offset" placeholder="-0.020">
-              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
-                Vertical plunge depth below table Z (negative descends deeper, e.g. -0.020m = -2cm).
-              </div>
-            </div>
-          </div>
-
-          <!-- Hand-Eye Calibration -->
-          <div class="card" style="margin-bottom: 0;">
-            <div class="card-title">HAND-EYE CALIBRATION</div>
-            <div class="form-group">
-              <label>Hand-Eye Result File</label>
-              <input type="text" id="cfg-he-file">
-            </div>
-            <div class="form-group">
-              <label>Base Compensation X (m)</label>
-              <input type="number" step="0.002" id="cfg-he-comp-x">
-            </div>
-            <div class="form-group">
-              <label>Base Compensation Y (m)</label>
-              <input type="number" step="0.002" id="cfg-he-comp-y">
-            </div>
-            <div class="form-group">
-              <label>Base Compensation Z (m)</label>
-              <input type="number" step="0.002" id="cfg-he-comp-z">
-            </div>
-          </div>
-
-          <!-- Ready Pose -->
-          <div class="card" style="margin-bottom: 0;">
-            <div class="card-title">READY POSE</div>
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
-              <div class="form-group">
-                <label>X (m)</label>
-                <input type="number" step="0.01" id="cfg-rp-x">
-              </div>
-              <div class="form-group">
-                <label>Y (m)</label>
-                <input type="number" step="0.01" id="cfg-rp-y">
-              </div>
-              <div class="form-group">
-                <label>Z (m)</label>
-                <input type="number" step="0.01" id="cfg-rp-z">
-              </div>
-              <div class="form-group">
-                <label>Pitch (rad)</label>
-                <input type="number" step="0.05" id="cfg-rp-pitch">
-              </div>
-            </div>
-          </div>
-
-          <!-- Gripper Configuration -->
-          <div class="card" style="margin-bottom: 0;">
-            <div class="card-title">GRIPPER CONFIGURATION</div>
-            <div class="form-group">
-              <label>Ready Open Width (meters, max stroke 0.09m)</label>
-              <input type="number" step="0.001" min="0.0" max="0.09" id="cfg-gripper-ready-open" placeholder="0.055">
-              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
-                Width gripper opens to at Ready Pose and approach (0.055m = 5.5cm).
-              </div>
-            </div>
-            <div class="form-group">
-              <label>Fixed Close Width (meters, optional)</label>
-              <input type="number" step="0.001" min="0.0" max="0.09" id="cfg-gripper-fixed-close" placeholder="0.030">
-              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
-                Fixed close target width (0.03m = 3.0cm). Leave blank to use adaptive YOLO detection width.
-              </div>
-            </div>
-            <div class="form-group">
-              <label>Close Offset Margin (meters)</label>
-              <input type="number" step="0.001" min="0.0" max="0.05" id="cfg-gripper-close-offset" placeholder="0.010">
-              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
-                Subtracted from YOLO jaw width when closing adaptively (0.01m = 1.0cm).
-              </div>
-            </div>
-            <button class="btn-main" style="width: 100%; margin-top: 6px; font-size: 0.82rem; padding: 8px 12px; border: 1px solid rgba(56, 189, 248, 0.3); color: var(--cyan); background: var(--surface-inset);" onclick="testGripperWidth()">
-              Test Gripper Width Now
-            </button>
-          </div>
-        </div>
-
-        <div style="display: flex; align-items: center; gap: 14px; margin-top: 14px; flex-wrap: wrap;">
-          <button class="btn-save-cfg" style="margin-top: 0;" onclick="saveConfiguration(false)">Save Configuration to default.yaml</button>
-          <span id="cfg-sync-status" style="font-size: 0.84rem; color: var(--success); font-weight: 500;">Synced with default.yaml</span>
-        </div>
-      </div>
-    </div>
-
     <!-- TAB: TEACH & RECORD (MANUAL ARM TEACHING & GRAVITY COMPENSATION) -->
     <div id="tab-teach" class="tab-content">
       <div style="display: grid; grid-template-columns: 1.15fr 1fr; gap: 20px; align-items: start;">
@@ -5694,8 +5594,163 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- TAB: CAMERA CALIBRATION (INTRINSICS) -->
-    <div id="tab-camera-calib" class="tab-content">
+    <!-- TAB: SETTINGS & CALIBRATION (SUBTABS: CONFIG, CAMERA CALIB, HAND-EYE CALIB) -->
+    <div id="tab-settings" class="tab-content">
+      <!-- Settings Subtab Navigation Header -->
+      <div class="card" style="margin-bottom: 16px; padding: 12px 18px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <span style="font-size: 0.78rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">Settings:</span>
+            <div class="settings-subtabs-bar">
+              <button id="subtab-btn-config" class="subtab-btn active" onclick="switchSettingsSubtab('config')" title="Configuration File (Robot & Camera Config)">Configuration File</button>
+              <button id="subtab-btn-camera-calib" class="subtab-btn" onclick="switchSettingsSubtab('camera-calib')" title="Camera Calibration (Intrinsics)">Camera Calibration</button>
+              <button id="subtab-btn-handeye-calib" class="subtab-btn" onclick="switchSettingsSubtab('handeye-calib')" title="Hand-Eye Calibration (Extrinsics)">Hand-Eye Calibration</button>
+            </div>
+          </div>
+          <span style="font-size: 0.78rem; color: var(--text-faint); font-family: var(--font-mono);">Hardware &bull; Optics &bull; Parameters</span>
+        </div>
+      </div>
+
+      <!-- SUBPANEL 1: CONFIGURATION FILE (config/default.yaml) -->
+      <div id="tab-config" class="settings-subpanel active">
+      <div class="card">
+        <div class="card-title">SYSTEM CONFIGURATION (config/default.yaml)</div>
+        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 16px;">
+          Adjust camera, table plane, hand-eye trims, and ready pose directly. Changes write directly to disk.
+        </p>
+
+        <div class="config-grid">
+          <!-- Camera Settings -->
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">CAMERA & FOCUS</div>
+            <div class="form-group">
+              <label>Camera Index / Path (camera.id)</label>
+              <input type="text" id="cfg-cam-id">
+            </div>
+            <div class="form-group">
+              <label>Fixed Focus Value (camera.focus)</label>
+              <input type="number" id="cfg-cam-focus">
+            </div>
+            <div class="form-group">
+              <label>Autofocus Mode (camera.autofocus)</label>
+              <select id="cfg-cam-autofocus">
+                <option value="false">false (Fixed Focus)</option>
+                <option value="true">true (Autofocus Enabled)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Intrinsics File</label>
+              <input type="text" id="cfg-cam-intrinsics">
+            </div>
+          </div>
+
+          <!-- Grasping Pipeline Settings -->
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">GRASP PLANE & OFFSETS</div>
+            <div class="form-group">
+              <label>Table Z Plane (meters, base frame)</label>
+              <input type="number" step="0.001" id="cfg-table-z">
+            </div>
+            <div class="form-group">
+              <label>Pre-Grasp Offset (meters)</label>
+              <input type="number" step="0.001" id="cfg-pregrasp-offset">
+            </div>
+            <div class="form-group">
+              <label>Insertion Depth (meters, X push)</label>
+              <input type="number" step="0.001" id="cfg-insertion-depth">
+            </div>
+            <div class="form-group">
+              <label>Grasp Z Offset / Depth (meters, vertical plunge)</label>
+              <input type="number" step="0.001" id="cfg-grasp-z-offset" placeholder="-0.020">
+              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
+                Vertical plunge depth below table Z (negative descends deeper, e.g. -0.020m = -2cm).
+              </div>
+            </div>
+          </div>
+
+          <!-- Hand-Eye Calibration -->
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">HAND-EYE CALIBRATION</div>
+            <div class="form-group">
+              <label>Hand-Eye Result File</label>
+              <input type="text" id="cfg-he-file">
+            </div>
+            <div class="form-group">
+              <label>Base Compensation X (m)</label>
+              <input type="number" step="0.002" id="cfg-he-comp-x">
+            </div>
+            <div class="form-group">
+              <label>Base Compensation Y (m)</label>
+              <input type="number" step="0.002" id="cfg-he-comp-y">
+            </div>
+            <div class="form-group">
+              <label>Base Compensation Z (m)</label>
+              <input type="number" step="0.002" id="cfg-he-comp-z">
+            </div>
+          </div>
+
+          <!-- Ready Pose -->
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">READY POSE</div>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+              <div class="form-group">
+                <label>X (m)</label>
+                <input type="number" step="0.01" id="cfg-rp-x">
+              </div>
+              <div class="form-group">
+                <label>Y (m)</label>
+                <input type="number" step="0.01" id="cfg-rp-y">
+              </div>
+              <div class="form-group">
+                <label>Z (m)</label>
+                <input type="number" step="0.01" id="cfg-rp-z">
+              </div>
+              <div class="form-group">
+                <label>Pitch (rad)</label>
+                <input type="number" step="0.05" id="cfg-rp-pitch">
+              </div>
+            </div>
+          </div>
+
+          <!-- Gripper Configuration -->
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">GRIPPER CONFIGURATION</div>
+            <div class="form-group">
+              <label>Ready Open Width (meters, max stroke 0.09m)</label>
+              <input type="number" step="0.001" min="0.0" max="0.09" id="cfg-gripper-ready-open" placeholder="0.055">
+              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
+                Width gripper opens to at Ready Pose and approach (0.055m = 5.5cm).
+              </div>
+            </div>
+            <div class="form-group">
+              <label>Fixed Close Width (meters, optional)</label>
+              <input type="number" step="0.001" min="0.0" max="0.09" id="cfg-gripper-fixed-close" placeholder="0.030">
+              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
+                Fixed close target width (0.03m = 3.0cm). Leave blank to use adaptive YOLO detection width.
+              </div>
+            </div>
+            <div class="form-group">
+              <label>Close Offset Margin (meters)</label>
+              <input type="number" step="0.001" min="0.0" max="0.05" id="cfg-gripper-close-offset" placeholder="0.010">
+              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
+                Subtracted from YOLO jaw width when closing adaptively (0.01m = 1.0cm).
+              </div>
+            </div>
+            <button class="btn-main" style="width: 100%; margin-top: 6px; font-size: 0.82rem; padding: 8px 12px; border: 1px solid rgba(56, 189, 248, 0.3); color: var(--cyan); background: var(--surface-inset);" onclick="testGripperWidth()">
+              Test Gripper Width Now
+            </button>
+          </div>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 14px; margin-top: 14px; flex-wrap: wrap;">
+          <button class="btn-save-cfg" style="margin-top: 0;" onclick="saveConfiguration(false)">Save Configuration to default.yaml</button>
+          <span id="cfg-sync-status" style="font-size: 0.84rem; color: var(--success); font-weight: 500;">Synced with default.yaml</span>
+        </div>
+      </div>
+      </div>
+
+      <!-- SUBPANEL 2: CAMERA CALIBRATION (INTRINSICS) -->
+      <div id="tab-camera-calib" class="settings-subpanel">
       <div style="display: grid; grid-template-columns: 1.15fr 1fr; gap: 20px; align-items: start;">
 
         <!-- LEFT BOARD: Checkerboard Live Stream & Capture -->
@@ -5838,10 +5893,10 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
 
       </div>
-    </div>
+      </div>
 
-    <!-- TAB: HAND-EYE CALIBRATION (EYE-IN-HAND EXTRINSICS) -->
-    <div id="tab-handeye-calib" class="tab-content">
+      <!-- SUBPANEL 3: HAND-EYE CALIBRATION (EYE-IN-HAND EXTRINSICS) -->
+      <div id="tab-handeye-calib" class="settings-subpanel">
       <div style="display: flex; flex-direction: column; gap: 16px;">
 
         <!-- Mode Selector Segmented Control -->
@@ -6023,6 +6078,7 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
 
       </div>
+      </div>
     </div>
 
     <!-- INTERACTIVE SPOTLIGHT PRODUCT TOUR OVERLAY -->
@@ -6060,13 +6116,52 @@ INDEX_HTML = """<!DOCTYPE html>
     let currentQueue = [];
 
     let currentTab = 'station';
+    let currentSettingsSubtab = 'config';
+
+    function switchSettingsSubtab(subtabId) {
+      if (!['config', 'camera-calib', 'handeye-calib'].includes(subtabId)) return;
+      currentSettingsSubtab = subtabId;
+      try { sessionStorage.setItem('active_settings_subtab', subtabId); } catch(e) {}
+
+      document.querySelectorAll('.subtab-btn').forEach(b => b.classList.remove('active'));
+      const activeBtn = document.getElementById(`subtab-btn-${subtabId}`);
+      if (activeBtn) activeBtn.classList.add('active');
+
+      document.querySelectorAll('.settings-subpanel').forEach(p => p.classList.remove('active'));
+      const activePanel = document.getElementById(`tab-${subtabId}`);
+      if (activePanel) activePanel.classList.add('active');
+
+      // Update overlay for calibration stream
+      fetch('/api/calib/overlay', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ tab: subtabId })
+      }).catch(() => {});
+
+      if (subtabId === 'config') {
+        loadConfiguration();
+      } else if (subtabId === 'camera-calib') {
+        fetchCameraCalibStatus();
+      } else if (subtabId === 'handeye-calib') {
+        fetchHandEyeCalibStatus();
+      }
+    }
+
     function switchTab(tabId) {
       if (tabId === 'guide') {
         startProductTour();
         return;
       }
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+
+      // Seamless backward compatibility: If called with a subtab ID directly, open Settings and switch to that subtab
+      if (['config', 'camera-calib', 'handeye-calib'].includes(tabId)) {
+        switchTab('settings');
+        switchSettingsSubtab(tabId);
+        return;
+      }
+
+      document.querySelectorAll('.nav-tabs .tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('main > .tab-content').forEach(c => c.classList.remove('active'));
       try { sessionStorage.setItem('active_tab', tabId); } catch(e) {}
       currentTab = tabId;
 
@@ -6075,6 +6170,11 @@ INDEX_HTML = """<!DOCTYPE html>
 
       const activeTabContent = document.getElementById(`tab-${tabId}`);
       if (activeTabContent) activeTabContent.classList.add('active');
+
+      if (tabId === 'settings') {
+        switchSettingsSubtab(currentSettingsSubtab);
+        return;
+      }
 
       // Notify backend to switch live stream overlay mode
       fetch('/api/calib/overlay', {
@@ -6271,7 +6371,7 @@ INDEX_HTML = """<!DOCTYPE html>
     let tourSteps = [];
 
     function startProductTour() {
-      const activeTabId = currentTab || 'station';
+      const activeTabId = (currentTab === 'settings') ? currentSettingsSubtab : (currentTab || 'station');
       tourSteps = TOUR_DATA[activeTabId] || TOUR_DATA['station'];
       if (!tourSteps || tourSteps.length === 0) return;
       tourActive = true;
@@ -9080,10 +9180,11 @@ INDEX_HTML = """<!DOCTYPE html>
         return;
       }
       if (e.code === 'Space') {
-        if (currentTab === 'camera-calib') {
+        const activeSubtab = (currentTab === 'settings') ? currentSettingsSubtab : currentTab;
+        if (activeSubtab === 'camera-calib') {
           e.preventDefault();
           captureCameraSample();
-        } else if (currentTab === 'handeye-calib' && currentHandEyeMode === 'manual') {
+        } else if (activeSubtab === 'handeye-calib' && currentHandEyeMode === 'manual') {
           e.preventDefault();
           captureHandEyeManualSample();
         }
@@ -9097,9 +9198,10 @@ INDEX_HTML = """<!DOCTYPE html>
       if (teachTab && teachTab.classList.contains('active')) {
         fetchTeachPose();
       }
-      if (currentTab === 'camera-calib') {
+      const activeSubtab = (currentTab === 'settings') ? currentSettingsSubtab : currentTab;
+      if (activeSubtab === 'camera-calib') {
         fetchCameraCalibStatus();
-      } else if (currentTab === 'handeye-calib') {
+      } else if (activeSubtab === 'handeye-calib') {
         fetchHandEyeCalibStatus();
       }
     }, 200);
@@ -9110,8 +9212,12 @@ INDEX_HTML = """<!DOCTYPE html>
     });
 
     try {
+      const savedSubtab = sessionStorage.getItem('active_settings_subtab');
+      if (savedSubtab && ['camera-calib', 'handeye-calib', 'config'].includes(savedSubtab)) {
+        currentSettingsSubtab = savedSubtab;
+      }
       const savedTab = sessionStorage.getItem('active_tab');
-      if (savedTab && ['station', 'waypoints', 'config', 'teach', 'camera-calib', 'handeye-calib'].includes(savedTab)) {
+      if (savedTab && ['station', 'fixed-motion', 'waypoints', 'teach', 'settings', 'config', 'camera-calib', 'handeye-calib'].includes(savedTab)) {
         switchTab(savedTab);
       }
     } catch(e) {}

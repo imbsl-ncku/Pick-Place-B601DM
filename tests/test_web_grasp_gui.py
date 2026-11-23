@@ -1652,7 +1652,40 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(res.code, 200)
         body = res.body.decode("utf-8")
 
-        # Nav Tab buttons
+        # Settings Navigation & Subtabs
+        self.assertIn("Settings", body)
+        self.assertIn("switchTab('settings')", body)
+        # Main nav bar must not have separate standalone tab buttons for the consolidated tasks
+        nav_tabs_html = body[body.find('<div class="nav-tabs">'):body.find('</div>', body.find('<div class="nav-tabs">'))]
+        self.assertNotIn("switchTab('camera-calib')", nav_tabs_html)
+        self.assertNotIn("switchTab('handeye-calib')", nav_tabs_html)
+        self.assertNotIn("switchTab('config')", nav_tabs_html)
+
+        self.assertIn('class="settings-subtabs-bar"', body)
+        self.assertIn('id="subtab-btn-config"', body)
+        self.assertIn('id="subtab-btn-camera-calib"', body)
+        self.assertIn('id="subtab-btn-handeye-calib"', body)
+        self.assertIn("switchSettingsSubtab", body)
+
+        # Subtasks order must be: 1) config, 2) camera-calib, 3) handeye-calib
+        idx_btn_cfg = body.find('id="subtab-btn-config"')
+        idx_btn_cam = body.find('id="subtab-btn-camera-calib"')
+        idx_btn_he = body.find('id="subtab-btn-handeye-calib"')
+        self.assertTrue(idx_btn_cfg < idx_btn_cam < idx_btn_he)
+
+        # No duplicate DOM IDs
+        self.assertEqual(body.count('id="tab-config"'), 1)
+        self.assertEqual(body.count('id="tab-camera-calib"'), 1)
+        self.assertEqual(body.count('id="tab-handeye-calib"'), 1)
+
+        # Subpanel order must also be: 1) tab-config (active), 2) tab-camera-calib, 3) tab-handeye-calib
+        idx_panel_cfg = body.find('id="tab-config"')
+        idx_panel_cam = body.find('id="tab-camera-calib"')
+        idx_panel_he = body.find('id="tab-handeye-calib"')
+        self.assertTrue(idx_panel_cfg < idx_panel_cam < idx_panel_he)
+
+        # Subtab labels
+        self.assertIn("Configuration File", body)
         self.assertIn("Camera Calibration", body)
         self.assertIn("Hand-Eye Calibration", body)
 
