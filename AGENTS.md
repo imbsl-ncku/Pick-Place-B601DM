@@ -159,7 +159,7 @@ When an object (e.g. Falcon tube) is selected for grasping, data traverses the p
 | `joint4` | `0x04` | `0x14` | Damiao 4310 | $[-2.618, +2.618]$ | $[-150^\circ, +150^\circ]$ | $200\,\text{rad/s}$ | `posvel` |
 | `joint5` | `0x05` | `0x15` | Damiao 4310 | $[-2.618, +2.618]$ | $[-150^\circ, +150^\circ]$ | $200\,\text{rad/s}$ | `posvel` |
 | `joint6` | `0x06` | `0x16` | Damiao 4310 | $[-3.140, +3.140]$ | $[-180^\circ, +180^\circ]$ | $200\,\text{rad/s}$ | `posvel` |
-| `gripper` | `0x07` | `0x17` | Damiao 4310 | $[0.0, 5.0]\,\text{rad}$ | $[0^\circ, 286^\circ]$ | Stroke: 0–9 cm | `mit` |
+| `gripper` | `0x07` | `0x17` | Damiao 4310 | $[0.0, 5.4]\,\text{rad}$ | $[0^\circ, 309^\circ]$ | Stroke: 0–9.6 cm | `mit` |
 
 ### 3.3 Rotation Mathematics & Conventions
 - **Euler Convention**: Intrinsic ZYX rotation order (equivalent to extrinsic XYZ rotations):
@@ -183,7 +183,7 @@ Developers must **reuse** these existing helpers rather than re-implementing mat
   *Returns*: `SelectedArmConfig(arm_type="dm", controller_mode="posvel")`.
 - `class GraspDriver(arm, controller, gripper_config=None, repo_root=None)`:
   - `start() -> None`: Initializes serial communication, retries mode ACKs up to 3 times, validates finite non-zero feedback, primes Cartesian setpoints, and attaches 500 Hz control loop.
-  - `open_gripper(distance_m=0.09, timeout=3.0) -> None`: Drives gripper to linear opening (0.0 to 0.09 m). Automatically transitions to `_STATE_IDLE` upon arrival to eliminate motor holding dither and wrist vibration.
+  - `open_gripper(distance_m=0.096, timeout=3.0) -> None`: Drives gripper to linear opening (0.0 to 0.096 m). Automatically transitions to `_STATE_IDLE` upon arrival to eliminate motor holding dither and wrist vibration.
   - `grasp(force=None, close_torque=None, kd_close=None, timeout=5.0) -> bool`: Closes jaws with compliant velocity/torque control. Detects stall ($|v| < 0.05$ rad/s) as successful object contact (`True`), or hard stop ($v \to 0$ at mechanical limit) as empty grasp (`False`).
   - `release_gripper(timeout=4.0) -> None`: Opens jaws and relaxes motor.
   - `get_gripper_state() -> tuple[float, float, float]`: Returns `(pos_rad, vel_rad_s, torq_nm)`.
@@ -309,7 +309,7 @@ robot:
     close_offset_m: 0.010      # Distance subtracted from detected object width (meters)
     fixed_close_m: 0.030       # Override: close to fixed stroke (0.03 = 3.0cm)
     dm:
-      angle_open: 4.0          # Damiao gripper motor target angle (rad)
+      angle_open: 5.4          # Damiao gripper motor target angle (rad)
       counterclockwise: true   # Motor rotation direction
       tau_max: 1.5             # Max allowed motor torque (Nm)
       close_torque: 1.0        # Closing torque limit (Nm)

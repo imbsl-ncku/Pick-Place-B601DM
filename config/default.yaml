@@ -1,6 +1,6 @@
 camera:
   type: webcam
-  id: 7
+  id: 4
   serial: null
   color_width: 1280
   color_height: 720
@@ -23,7 +23,7 @@ calibration:
     target_samples: 25
     max_attempts: 60
   hand_eye_compensation_m:
-    x: 0.02
+    x: 0.01
     y: 0.01
     z: 0
 detection:
@@ -36,7 +36,7 @@ robot:
     close_offset_m: 0.01
     fixed_close_m: 0.03
     dm:
-      angle_open: 4.0
+      angle_open: 5.4
       counterclockwise: true
       tau_max: 1.5
       close_torque: 1.0
@@ -50,7 +50,7 @@ robot:
   ready_pose:
     x: 0.25
     y: 0
-    z: 0.32
+    z: 0.33
     roll: 0.0
     pitch: 0.7
     duration: 3.0
@@ -70,7 +70,7 @@ grasp_pipeline:
     depth_quantile: 0.5
     pregrasp_offset_m: 0.15
     insertion_depth_m: 0
-    grasp_z_offset_m: -0.02
+    grasp_z_offset_m: -0.01
     min_base_z_m: 0.0
 graspnet:
   checkpoint: checkpoint-rs.tar

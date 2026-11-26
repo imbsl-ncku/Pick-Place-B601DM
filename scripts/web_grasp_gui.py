@@ -22,10 +22,15 @@ import argparse
 import atexit
 import collections
 import copy
+import fcntl
+import glob
 import json
 import logging
 import os
+import re
 import signal
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -450,16 +455,17 @@ def _get_live_arm_pose(state: Any) -> dict[str, Any]:
         except Exception:
             pass
 
-    # Read gripper width
-    gripper_width_m = 0.055
+    # Read gripper width (convert motor radians -> jaw opening distance in meters)
+    gripper_width_m = float(getattr(state, "gripper_target_width_m", getattr(state, "gripper_ready_open_m", 0.055)))
     if not dry_run and grasp_driver is not None:
         try:
-            pos_m, _, _ = grasp_driver.get_gripper_state()
-            gripper_width_m = float(pos_m)
+            if hasattr(grasp_driver, "get_gripper_distance_m"):
+                gripper_width_m = float(grasp_driver.get_gripper_distance_m())
+            else:
+                pos_val, _, _ = grasp_driver.get_gripper_state()
+                gripper_width_m = float(pos_val)
         except Exception:
             pass
-    elif hasattr(state, "gripper_ready_open_m") and state.gripper_ready_open_m is not None:
-        gripper_width_m = float(state.gripper_ready_open_m)
 
     return {
         "active": getattr(state, "teach_mode_active", False),
@@ -478,6 +484,7 @@ def _get_live_arm_pose(state: Any) -> dict[str, Any]:
         },
         "gripper_width_m": round(float(gripper_width_m), 4),
         "gripper_width_cm": round(float(gripper_width_m * 100.0), 2),
+        "gripper_width_mm": round(float(gripper_width_m * 1000.0), 1),
     }
 
 
@@ -577,6 +584,7 @@ class SystemState:
         self.gravity_controller: Optional[Any] = None
         self.staged_waypoints: list[dict[str, Any]] = []
         self.sim_teach_start_time: float = time.time()
+        self.gripper_target_width_m: float = self.gripper_ready_open_m
 
         # Active Video Overlay Mode ('station', 'camera_calib', 'hand_eye_calib')
         self.active_overlay_mode: str = "station"
@@ -2068,7 +2076,7 @@ class RobotWorker(threading.Thread):
             width = float(target_width) if target_width is not None else self.state.gripper_ready_open_m
         except (ValueError, TypeError):
             width = self.state.gripper_ready_open_m
-        width = max(0.0, min(0.09, width))
+        width = max(0.0, min(0.096, width))
         self.state.log(f"Setting gripper width to {width * 100:.1f} cm ({width:.3f} m)...")
         if not dry and driver is not None:
             try:
@@ -2318,6 +2326,7 @@ class RobotWorker(threading.Thread):
             dry = self.state.dry_run or self.state.arm is None
             arm = self.state.arm
             ctrl = self.state.controller
+            driver = self.state.grasp_driver
 
         self.state.log("[TEACH] Activating Gravity Compensation / Teach Mode...")
         if not dry and arm is not None:
@@ -2332,10 +2341,42 @@ class RobotWorker(threading.Thread):
                 if ctrl is not None:
                     ctrl._running = False
 
-                # 2. Instantiate and start GravityCompensation
+                # 2. Ensure gripper enters MIT mode, then start GravityCompensation on J1-J6
+                #    while multiplexing GraspDriver.gripper_tick(dt) on the same 500 Hz loop.
+                if getattr(arm, "has_gripper", False) and hasattr(arm, "gripper"):
+                    arm.gripper.mode_mit()
+
                 if GravityCompensation is not None:
-                    gc = GravityCompensation(arm)
+                    class _TeachArmNoGripperProxy:
+                        """Presents arm with has_gripper=False so SDK GC yields J7 to GraspDriver."""
+
+                        def __init__(self, real_arm: Any, real_driver: Optional[Any]) -> None:
+                            object.__setattr__(self, "_arm", real_arm)
+                            object.__setattr__(self, "_driver", real_driver)
+
+                        @property
+                        def has_gripper(self) -> bool:
+                            return False
+
+                        def start_control_loop(self, gc_loop_cb: Any, rate: Optional[float] = None) -> None:
+                            real_arm = object.__getattribute__(self, "_arm")
+                            real_driver = object.__getattribute__(self, "_driver")
+
+                            def _combined_teach_loop(_r: Any, dt: float) -> None:
+                                gc_loop_cb(self, dt)
+                                if real_driver is not None and hasattr(real_driver, "gripper_tick"):
+                                    real_driver.gripper_tick(dt)
+
+                            real_arm.start_control_loop(_combined_teach_loop, rate=rate)
+
+                        def __getattr__(self, name: str) -> Any:
+                            return getattr(object.__getattribute__(self, "_arm"), name)
+
+                    arm_proxy = _TeachArmNoGripperProxy(arm, driver)
+                    gc = GravityCompensation(arm_proxy)
                     gc.start()
+                    if driver is not None and hasattr(driver, "_prime_gripper_state"):
+                        driver._prime_gripper_state()
                     with self.state.lock:
                         self.state.gravity_controller = gc
                 else:
@@ -3011,6 +3052,192 @@ class ConfigApiHandler(tornado.web.RequestHandler):
             self.write(json.dumps({"error": str(e)}))
 
 
+def list_v4l2_video_capture_devices() -> list[dict[str, Any]]:
+    """
+    Enumerate connected V4L2 video capture devices.
+    Filters out metadata capture nodes (e.g. index 1 /dev/video5 or /dev/video10).
+    Uses fast ioctl VIDIOC_QUERYCAP and falls back to sysfs and v4l2-ctl.
+    """
+    cameras: list[dict[str, Any]] = []
+    VIDIOC_QUERYCAP = 0x80685600
+    V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+    V4L2_CAP_DEVICE_CAPS = 0x80000000
+
+    nodes = sorted(
+        glob.glob("/dev/video*"),
+        key=lambda p: int(re.search(r"\d+", p).group()) if re.search(r"\d+", p) else 999,
+    )
+
+    for node in nodes:
+        idx_match = re.search(r"\d+", node)
+        index = int(idx_match.group()) if idx_match else -1
+        card_str = ""
+        bus_info = ""
+        is_capture = False
+
+        # 1. Primary: Fast ioctl query
+        try:
+            fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                buf = bytearray(104)
+                fcntl.ioctl(fd, VIDIOC_QUERYCAP, buf)
+                driver, card, bus, version, caps, dev_caps = struct.unpack("<16s32s32sIII12x", buf)
+                card_str = card.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+                bus_info = bus.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+                effective_caps = dev_caps if (caps & V4L2_CAP_DEVICE_CAPS) else caps
+                is_capture = bool(effective_caps & V4L2_CAP_VIDEO_CAPTURE)
+            finally:
+                os.close(fd)
+        except Exception:
+            # 2. Secondary fallback: check sysfs
+            base = os.path.basename(node)
+            vname_path = f"/sys/class/video4linux/{base}/name"
+            if os.path.exists(vname_path):
+                try:
+                    with open(vname_path, "r", encoding="utf-8") as vf:
+                        card_str = vf.read().strip()
+                except Exception:
+                    pass
+            vidx_path = f"/sys/class/video4linux/{base}/index"
+            if os.path.exists(vidx_path):
+                try:
+                    with open(vidx_path, "r", encoding="utf-8") as vif:
+                        if vif.read().strip() == "0":
+                            is_capture = True
+                except Exception:
+                    pass
+
+        if is_capture:
+            display_name = f"{card_str} ({bus_info})" if bus_info else (card_str or node)
+            cameras.append({
+                "device": node,
+                "index": index,
+                "name": display_name,
+                "card": card_str or os.path.basename(node),
+                "bus_info": bus_info,
+            })
+
+    # 3. Tertiary fallback: If cameras is empty but v4l2-ctl exists, try v4l2-ctl
+    if not cameras:
+        try:
+            out = subprocess.check_output(["v4l2-ctl", "--list-devices"], text=True)
+            current_name = ""
+            for line in out.splitlines():
+                if not line:
+                    continue
+                if not line.startswith("\t") and not line.startswith(" "):
+                    current_name = line.strip().rstrip(":")
+                else:
+                    dev = line.strip()
+                    if dev.startswith("/dev/video"):
+                        idx_m = re.search(r"\d+", dev)
+                        idx_val = int(idx_m.group()) if idx_m else -1
+                        cameras.append({
+                            "device": dev,
+                            "index": idx_val,
+                            "name": current_name,
+                            "card": current_name,
+                            "bus_info": "",
+                        })
+        except Exception:
+            pass
+
+    return cameras
+
+
+class SystemCamerasApiHandler(tornado.web.RequestHandler):
+    """GET endpoint to list all available video capture devices."""
+
+    def get(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        cameras = list_v4l2_video_capture_devices()
+        active_cam = state.cfg.get("camera", {}).get("id", None)
+        active_cam_str = str(active_cam).strip() if active_cam is not None else ""
+
+        for cam in cameras:
+            cam["is_active"] = (
+                str(cam["index"]) == active_cam_str
+                or cam["device"] == active_cam_str
+                or cam["device"].endswith(f"/video{active_cam_str}")
+            )
+
+        self.set_header("Content-Type", "application/json")
+        self.write(json.dumps({
+            "cameras": cameras,
+            "active_camera_id": active_cam,
+        }))
+
+
+class SystemCameraPreviewHandler(tornado.web.RequestHandler):
+    """GET endpoint to capture a single preview snapshot from a designated camera."""
+
+    def get(self) -> None:
+        state: SystemState = self.application.settings["system_state"]
+        device_arg = self.get_argument("device", "").strip()
+
+        if not device_arg:
+            self.set_status(400)
+            self.write(json.dumps({"error": "Missing device query argument"}))
+            return
+
+        active_cam = state.cfg.get("camera", {}).get("id", None)
+        active_cam_str = str(active_cam).strip() if active_cam is not None else ""
+        is_active = (
+            device_arg == active_cam_str
+            or device_arg.endswith(f"/video{active_cam_str}")
+            or (device_arg.isdigit() and str(active_cam) == device_arg)
+        )
+
+        thumb = None
+
+        # Case 1: Device is the currently active camera and streaming in GUI
+        if is_active:
+            with state.lock:
+                if state.latest_raw_frame is not None:
+                    thumb = state.latest_raw_frame.copy()
+
+        # Case 2: Device is another camera or active camera frame not yet acquired
+        if thumb is None and not is_active:
+            try:
+                dev_target: Any = int(device_arg) if device_arg.isdigit() else device_arg
+                cap = cv2.VideoCapture(dev_target, cv2.CAP_V4L2)
+                if not cap.isOpened() and isinstance(dev_target, int):
+                    cap = cv2.VideoCapture(f"/dev/video{dev_target}", cv2.CAP_V4L2)
+
+                if cap.isOpened():
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                    ret, frame = cap.read()
+                    if ret and frame is not None and frame.size > 0:
+                        thumb = frame
+                cap.release()
+            except Exception:
+                pass
+
+        # If still None, generate a clean placeholder
+        if thumb is None:
+            placeholder = np.full((240, 320, 3), (25, 26, 19), dtype=np.uint8)
+            cv2.rectangle(placeholder, (2, 2), (317, 237), (45, 55, 72), 1)
+            msg = "Active Stream (Live in Station)" if is_active else "Device Busy / No Signal"
+            cv2.putText(placeholder, msg, (18, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (160, 160, 160), 1, cv2.LINE_AA)
+            thumb = placeholder
+        else:
+            h, w = thumb.shape[:2]
+            if w > 400:
+                scale = 400.0 / w
+                thumb = cv2.resize(thumb, (400, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+        ok, jpeg_bytes = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok:
+            self.set_status(500)
+            self.write(b"Failed to encode JPEG")
+            return
+
+        self.set_header("Content-Type", "image/jpeg")
+        self.set_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.write(jpeg_bytes.tobytes())
+
+
 class TeachApiHandler(tornado.web.RequestHandler):
     """Endpoints for live arm pose telemetry, gravity compensation mode toggle, and waypoint staging/committing."""
 
@@ -3038,6 +3265,41 @@ class TeachApiHandler(tornado.web.RequestHandler):
             if action == "stop":
                 robot_worker.submit("stop_teach_mode")
                 self.write(json.dumps({"success": True, "message": "Stopping Teach Mode and homing safely..."}))
+                return
+
+            if action == "set_gripper" or self.request.path.endswith("/api/teach/gripper"):
+                with state.lock:
+                    can_move = bool(state.robot_enabled or state.teach_mode_active)
+                    dry = state.dry_run or state.arm is None or state.grasp_driver is None
+                    driver = state.grasp_driver
+                    default_m = state.gripper_ready_open_m
+                if not can_move:
+                    self.set_status(400)
+                    self.write(json.dumps({
+                        "success": False,
+                        "error": "Robot motors disabled. Enable robot or start Teach Mode first.",
+                    }))
+                    return
+                if "width_mm" in body and body["width_mm"] is not None:
+                    width_m = float(body["width_mm"]) / 1000.0
+                elif "width_m" in body and body["width_m"] is not None:
+                    width_m = float(body["width_m"])
+                else:
+                    width_m = float(default_m)
+                width_m = float(np.clip(width_m, 0.0, 0.096))
+                width_mm = round(width_m * 1000.0, 1)
+
+                with state.lock:
+                    state.gripper_target_width_m = width_m
+
+                if not dry and driver is not None:
+                    driver.set_gripper_distance_nonblocking(width_m, auto_idle=True)
+
+                self.write(json.dumps({
+                    "success": True,
+                    "width_m": round(width_m, 4),
+                    "width_mm": width_mm,
+                }))
                 return
 
             if action == "stage_add":
@@ -4246,7 +4508,7 @@ INDEX_HTML = """<!DOCTYPE html>
       border-radius: var(--radius-sm);
       font-size: 0.82rem;
       border: 1px solid var(--card-border-subtle);
-      transition: all 0.15s ease;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
       cursor: pointer;
       user-select: none;
     }
@@ -4259,48 +4521,58 @@ INDEX_HTML = """<!DOCTYPE html>
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 16px;
-      height: 22px;
+      width: 22px;
+      height: 26px;
       cursor: grab;
       color: var(--text-muted);
       font-family: monospace;
       font-weight: 700;
-      font-size: 0.85rem;
+      font-size: 0.9rem;
       letter-spacing: -2px;
-      opacity: 0.4;
+      opacity: 0.55;
       transition: opacity 0.15s ease, color 0.15s ease;
       margin-right: 4px;
       flex-shrink: 0;
       user-select: none;
+      touch-action: none;
     }
     .wp-drag-handle:hover {
       opacity: 1;
       color: #38bdf8;
     }
     .wp-item-row:hover .wp-drag-handle {
-      opacity: 0.85;
+      opacity: 0.9;
     }
     .wp-drag-handle:active {
       cursor: grabbing;
     }
     .wp-item-row.dragging {
-      opacity: 0.35;
-      background: rgba(10, 132, 255, 0.08) !important;
-      border: 1px dashed rgba(10, 132, 255, 0.7) !important;
-      transform: scale(0.99);
+      opacity: 0.4;
+      background: rgba(10, 132, 255, 0.12) !important;
+      border: 1px dashed rgba(10, 132, 255, 0.75) !important;
       cursor: grabbing !important;
     }
     .wp-item-row.drag-over-top {
-      border-top: 2px solid #0a84ff !important;
-      box-shadow: 0 -4px 10px rgba(10, 132, 255, 0.35);
+      box-shadow: inset 0 3px 0 #0a84ff, 0 -2px 8px rgba(10, 132, 255, 0.35);
     }
     .wp-item-row.drag-over-bottom {
-      border-bottom: 2px solid #0a84ff !important;
-      box-shadow: 0 4px 10px rgba(10, 132, 255, 0.35);
+      box-shadow: inset 0 -3px 0 #0a84ff, 0 2px 8px rgba(10, 132, 255, 0.35);
     }
     .wps-table-container.container-drag-over {
       border-color: rgba(10, 132, 255, 0.5);
       background: rgba(10, 132, 255, 0.03);
+    }
+    .wp-drag-ghost {
+      position: fixed;
+      top: 0;
+      left: 0;
+      z-index: 9999;
+      pointer-events: none;
+      opacity: 0.92;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(10, 132, 255, 0.6);
+      background: #172238;
+      border-radius: var(--radius-sm);
+      will-change: transform;
     }
     .wp-item-editing {
       flex-direction: column;
@@ -4874,6 +5146,196 @@ INDEX_HTML = """<!DOCTYPE html>
     .tour-btn-primary:hover:not(:disabled) {
       background: var(--primary-hover);
     }
+
+    /* Camera Scanner & Test Preview Modal */
+    .cam-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.75);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      z-index: 500;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .cam-modal-backdrop.active {
+      display: flex;
+    }
+    .cam-modal-window {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius-lg);
+      width: 100%;
+      max-width: 860px;
+      max-height: 88vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.75);
+      overflow: hidden;
+      animation: modalFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    @keyframes modalFadeIn {
+      from { opacity: 0; transform: scale(0.96); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    .cam-modal-header {
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--card-border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--card-bg-elevated);
+    }
+    .cam-modal-title {
+      font-size: 0.95rem;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: 0.03em;
+    }
+    .cam-modal-body {
+      padding: 20px 24px;
+      overflow-y: auto;
+      flex: 1;
+    }
+    .cam-modal-footer {
+      padding: 14px 24px;
+      border-top: 1px solid var(--card-border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--card-bg-elevated);
+    }
+    .camera-cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+      gap: 16px;
+    }
+    .camera-card {
+      background: var(--surface-inset);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: all 0.2s ease;
+    }
+    .camera-card:hover {
+      border-color: rgba(10, 132, 255, 0.4);
+    }
+    .camera-card.active-camera {
+      border-color: var(--primary);
+      box-shadow: 0 0 14px rgba(10, 132, 255, 0.22);
+    }
+    .camera-card-header {
+      padding: 12px 14px;
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid var(--card-border-subtle);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .camera-card-name {
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      word-break: break-all;
+    }
+    .camera-card-path {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    .camera-card-preview {
+      position: relative;
+      width: 100%;
+      height: 200px;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .camera-card-img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #050811;
+    }
+    .camera-card-footer {
+      padding: 12px 14px;
+      border-top: 1px solid var(--card-border-subtle);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      background: rgba(255, 255, 255, 0.01);
+    }
+
+    /* J7 Gripper Manual Slider Control Panel */
+    .gripper-slider-card {
+      background: var(--surface-inset);
+      border: 1px solid var(--card-border-subtle);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+    }
+    .gripper-slider-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 12px;
+    }
+    .gripper-slider-title {
+      font-size: 1.02rem;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+    .gripper-slider-readout {
+      font-family: var(--font-mono);
+      font-size: 0.98rem;
+      font-weight: 600;
+      color: #10b981;
+      font-variant-numeric: tabular-nums;
+    }
+    .gripper-range-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #dc2626 0%, #d97706 45%, #10b981 100%);
+      outline: none;
+      cursor: pointer;
+    }
+    .gripper-range-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #f5f0e6;
+      border: 2px solid rgba(0, 0, 0, 0.28);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      cursor: grab;
+      transition: transform 0.1s ease;
+    }
+    .gripper-range-slider::-webkit-slider-thumb:active {
+      cursor: grabbing;
+      transform: scale(1.08);
+    }
+    .gripper-range-slider::-moz-range-thumb {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #f5f0e6;
+      border: 2px solid rgba(0, 0, 0, 0.28);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      cursor: grab;
+    }
   </style>
 </head>
 <body>
@@ -5063,10 +5525,7 @@ INDEX_HTML = """<!DOCTYPE html>
               <span id="fixed-wps-count" style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums;">0 waypoints</span>
             </div>
             
-            <div id="fixed-wps-list" class="wps-table-container"
-                 ondragover="handleFixedWpContainerDragOver(event)"
-                 ondragleave="handleFixedWpContainerDragLeave(event)"
-                 ondrop="handleFixedWpContainerDrop(event)"></div>
+            <div id="fixed-wps-list" class="wps-table-container"></div>
 
             <!-- Form to add a Fixed Cartesian Waypoint -->
             <div class="wp-form-box">
@@ -5173,7 +5632,7 @@ INDEX_HTML = """<!DOCTYPE html>
                 <button type="button" class="btn" style="background:var(--card-bg-elevated); color:#38bdf8; border:1px solid rgba(56,189,248,0.3); font-size:0.82rem; padding:8px;" onclick="validateFixedSequenceIK()">
                   Validate Reachability (IK)
                 </button>
-                <button type="button" class="btn" style="background:rgba(239,68,68,0.15); color:#ef4444; border:1px solid rgba(239,68,68,0.4); font-size:0.82rem; font-weight:700; padding:8px;" onclick="triggerEmergencyStop()">
+                <button type="button" class="btn" style="background:rgba(239,68,68,0.15); color:#ef4444; border:1px solid rgba(239,68,68,0.4); font-size:0.82rem; font-weight:700; padding:8px;" onclick="emergencyStop()">
                   EMERGENCY STOP
                 </button>
               </div>
@@ -5238,10 +5697,7 @@ INDEX_HTML = """<!DOCTYPE html>
               <span id="approach-count" style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums;">0 waypoints</span>
             </div>
             
-            <div id="approach-wps-list" class="wps-table-container"
-                 ondragover="handleWpContainerDragOver(event, 'approach')"
-                 ondragleave="handleWpContainerDragLeave(event, 'approach')"
-                 ondrop="handleWpContainerDrop(event, 'approach')"></div>
+            <div id="approach-wps-list" class="wps-table-container"></div>
 
             <!-- Form to add an Approach Waypoint -->
             <div class="wp-form-box">
@@ -5318,10 +5774,7 @@ INDEX_HTML = """<!DOCTYPE html>
               <span id="retreat-count" style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums;">2 waypoints</span>
             </div>
 
-            <div id="retreat-wps-list" class="wps-table-container"
-                 ondragover="handleWpContainerDragOver(event, 'retreat')"
-                 ondragleave="handleWpContainerDragLeave(event, 'retreat')"
-                 ondrop="handleWpContainerDrop(event, 'retreat')"></div>
+            <div id="retreat-wps-list" class="wps-table-container"></div>
 
             <!-- Form to add a Retreat Waypoint -->
             <div class="wp-form-box">
@@ -5548,8 +6001,44 @@ INDEX_HTML = """<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- RIGHT BOARD: Recorded Waypoints Board (Inspection & Staging) -->
-        <div class="card" style="margin-bottom: 0;">
+        <!-- RIGHT COLUMN: Dedicated J7 Gripper Panel + Recorded Waypoints Board -->
+        <div style="display: flex; flex-direction: column; gap: 20px;">
+
+          <!-- DEDICATED PANEL: J7 GRIPPER MANUAL CONTROL -->
+          <div class="card" id="teach-gripper-panel" style="margin-bottom: 0;">
+            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+              <span>J7 GRIPPER MANUAL CONTROL</span>
+              <span id="teach-gripper-ctrl-badge" class="status-badge" style="background: rgba(16, 185, 129, 0.12); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.28);">0 - 96 MM MIT</span>
+            </div>
+
+            <div class="gripper-slider-card">
+              <div class="gripper-slider-header">
+                <span class="gripper-slider-title">J7 Gripper</span>
+                <span id="teach-j7-readout" class="gripper-slider-readout">55 mm</span>
+              </div>
+              <input type="range" id="teach-j7-slider" class="gripper-range-slider" min="0" max="96" step="1" value="55"
+                     oninput="onJ7GripperInput(this.value)"
+                     onchange="onJ7GripperCommit(this.value)">
+              <div style="display: flex; justify-content: space-between; font-size: 0.70rem; color: var(--text-faint); font-family: var(--font-mono); margin-top: 8px;">
+                <span>0 mm (Closed)</span>
+                <span>48 mm</span>
+                <span>96 mm (Open)</span>
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px;">
+              <button type="button" class="btn-sm" style="background: var(--surface-inset); color: #f87171; border: 1px solid var(--card-border);" onclick="setJ7GripperPreset(0)">0 mm Close</button>
+              <button type="button" class="btn-sm" style="background: var(--surface-inset); color: #fbbf24; border: 1px solid var(--card-border);" onclick="setJ7GripperPreset(30)">30 mm Fit</button>
+              <button type="button" class="btn-sm" style="background: var(--surface-inset); color: #38bdf8; border: 1px solid var(--card-border);" onclick="setJ7GripperPreset(55)">55 mm Ready</button>
+              <button type="button" class="btn-sm" style="background: var(--surface-inset); color: #10b981; border: 1px solid var(--card-border);" onclick="setJ7GripperPreset(96)">96 mm Open</button>
+            </div>
+            <div id="teach-j7-status-note" style="font-size: 0.74rem; color: var(--text-faint); margin-top: 8px;">
+              Drag slider to open/close J7 to exact millimeter width for fitting &amp; testing. Relaxes to idle once positioned.
+            </div>
+          </div>
+
+          <!-- Recorded Waypoints Board (Inspection & Staging) -->
+          <div class="card" style="margin-bottom: 0;">
           <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
             <span>RECORDED WAYPOINTS BOARD</span>
             <span id="teach-staged-count" class="status-badge" style="background: rgba(10, 132, 255, 0.12); color: #60a5fa; border: 1px solid rgba(10, 132, 255, 0.28);">0 STAGED</span>
@@ -5591,6 +6080,8 @@ INDEX_HTML = """<!DOCTYPE html>
 
         </div>
 
+        </div>
+
       </div>
     </div>
 
@@ -5624,8 +6115,18 @@ INDEX_HTML = """<!DOCTYPE html>
           <div class="card" style="margin-bottom: 0;">
             <div class="card-title">CAMERA & FOCUS</div>
             <div class="form-group">
-              <label>Camera Index / Path (camera.id)</label>
-              <input type="text" id="cfg-cam-id">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                <label style="margin-bottom: 0;">Camera Index / Path (camera.id)</label>
+                <button type="button" class="btn-guide-pill" id="btn-scan-cameras" onclick="openCameraScannerModal()" style="font-size: 0.72rem; padding: 2px 10px;" title="Scan V4L2 devices and test view snapshots">
+                  LOOKUP & TEST CAMERAS
+                </button>
+              </div>
+              <div style="display: flex; gap: 8px;">
+                <input type="text" id="cfg-cam-id" style="flex: 1;">
+                <button type="button" class="btn-sm" id="btn-open-cam-modal" onclick="openCameraScannerModal()" style="background: var(--card-bg-elevated); color: var(--text-primary); white-space: nowrap; border: 1px solid var(--card-border);" title="Scan connected video devices">
+                  Scan Devices
+                </button>
+              </div>
             </div>
             <div class="form-group">
               <label>Fixed Focus Value (camera.focus)</label>
@@ -5716,15 +6217,15 @@ INDEX_HTML = """<!DOCTYPE html>
           <div class="card" style="margin-bottom: 0;">
             <div class="card-title">GRIPPER CONFIGURATION</div>
             <div class="form-group">
-              <label>Ready Open Width (meters, max stroke 0.09m)</label>
-              <input type="number" step="0.001" min="0.0" max="0.09" id="cfg-gripper-ready-open" placeholder="0.055">
+              <label>Ready Open Width (meters, max stroke 0.096m)</label>
+              <input type="number" step="0.001" min="0.0" max="0.096" id="cfg-gripper-ready-open" placeholder="0.055">
               <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
                 Width gripper opens to at Ready Pose and approach (0.055m = 5.5cm).
               </div>
             </div>
             <div class="form-group">
               <label>Fixed Close Width (meters, optional)</label>
-              <input type="number" step="0.001" min="0.0" max="0.09" id="cfg-gripper-fixed-close" placeholder="0.030">
+              <input type="number" step="0.001" min="0.0" max="0.096" id="cfg-gripper-fixed-close" placeholder="0.030">
               <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
                 Fixed close target width (0.03m = 3.0cm). Leave blank to use adaptive YOLO detection width.
               </div>
@@ -6106,6 +6607,43 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
     </div>
   </main>
+
+  <!-- Camera Scanner & Test Preview Modal -->
+  <div id="cam-scanner-modal" class="cam-modal-backdrop" onclick="onCamModalBackdropClick(event)">
+    <div class="cam-modal-window" onclick="event.stopPropagation()">
+      <div class="cam-modal-header">
+        <div>
+          <div class="cam-modal-title">CONNECTED CAMERAS &amp; TEST PREVIEW</div>
+          <div style="font-size: 0.78rem; color: var(--text-muted); margin-top: 2px;">
+            Probe connected V4L2 video devices, inspect live visual snapshots, and select the aligned camera.
+          </div>
+        </div>
+        <button type="button" class="btn-sm" onclick="closeCameraScannerModal()" style="background: transparent; border: 1px solid var(--card-border); color: var(--text-muted); font-size: 0.95rem; padding: 4px 10px; cursor: pointer;">
+          ✕
+        </button>
+      </div>
+
+      <div class="cam-modal-body" id="cam-scanner-body">
+        <div style="text-align: center; padding: 40px; color: var(--text-muted);">
+          Scanning video devices...
+        </div>
+      </div>
+
+      <div class="cam-modal-footer">
+        <div style="font-size: 0.76rem; color: var(--text-faint); font-family: var(--font-mono);" id="cam-scanner-info">
+          V4L2 Video Capture Nodes
+        </div>
+        <div style="display: flex; gap: 10px;">
+          <button type="button" class="btn-sm" onclick="refreshCameraScannerList()" style="background: var(--card-bg); color: var(--text); border: 1px solid var(--card-border);">
+            Rescan Devices
+          </button>
+          <button type="button" class="btn-sm" onclick="closeCameraScannerModal()" style="background: var(--surface-inset); color: var(--text-muted); border: 1px solid var(--card-border);">
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast">Configuration saved successfully</div>
 
@@ -7196,6 +7734,7 @@ INDEX_HTML = """<!DOCTYPE html>
     }
 
     function openEditWaypoint(type, idx, evt) {
+      if (Date.now() < _suppressWpClickUntil) return;
       if (evt && evt.target && (evt.target.closest('.queue-item-remove') || evt.target.closest('.wp-drag-handle'))) return;
       editingWaypoint = { type: type, index: idx };
       renderWaypointsList('approach', currentApproachWps);
@@ -7281,133 +7820,167 @@ INDEX_HTML = """<!DOCTYPE html>
       showToast(`Waypoint #${idx + 1} (${type}) updated and saved!`);
     }
 
-    let draggedWp = null;
+    // Lightweight pointer-based full-row hold-and-drag (no HTML5 DnD compositor lag/crashes)
+    let _activePointerDrag = null;
+    let _suppressWpClickUntil = 0;
 
-    function handleWpDragStart(event, type, idx) {
-      if (editingWaypoint || (event.target && event.target.closest('.queue-item-remove'))) {
-        event.preventDefault();
-        return;
-      }
-      draggedWp = { type: type, index: idx };
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', JSON.stringify({ type, index: idx }));
-      const target = event.currentTarget;
-      setTimeout(() => {
-        if (target) target.classList.add('dragging');
-      }, 0);
-    }
+    function _startListPointerDrag(event, containerId, fromIdx, onReorder) {
+      if (event.button !== undefined && event.button !== 0) return;
+      if (event.target && event.target.closest('button, input, select, textarea, a, .queue-item-remove')) return;
 
-    function handleWpDragOver(event, type, idx) {
-      if (!draggedWp || draggedWp.type !== type) return;
-      event.preventDefault();
-      event.stopPropagation();
-      event.dataTransfer.dropEffect = 'move';
+      const container = document.getElementById(containerId);
+      if (!container) return;
+      const rows = Array.from(container.querySelectorAll('.wp-item-row[data-index]'));
+      const sourceRow = rows[fromIdx];
+      if (!sourceRow || rows.length < 2) return;
 
-      const target = event.currentTarget;
-      const rect = target.getBoundingClientRect();
-      const midY = rect.top + rect.height / 2;
-      if (event.clientY < midY) {
-        target.classList.add('drag-over-top');
-        target.classList.remove('drag-over-bottom');
-      } else {
-        target.classList.add('drag-over-bottom');
-        target.classList.remove('drag-over-top');
-      }
-    }
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const sourceRect = sourceRow.getBoundingClientRect();
+      const grabOffsetX = startX - sourceRect.left;
+      const grabOffsetY = startY - sourceRect.top;
 
-    function handleWpDragLeave(event) {
-      const target = event.currentTarget;
-      target.classList.remove('drag-over-top', 'drag-over-bottom');
-    }
+      let hasMoved = false;
+      let ghostEl = null;
+      let currentTargetIdx = fromIdx;
+      let currentIsAfter = false;
+      let lastHighlightedRow = null;
+      let rafId = null;
+      let latestClientX = startX;
+      let latestClientY = startY;
 
-    async function handleWpDrop(event, type, targetIdx) {
-      event.preventDefault();
-      event.stopPropagation();
-      const target = event.currentTarget;
-      const isAfter = target.classList.contains('drag-over-bottom');
-      target.classList.remove('drag-over-top', 'drag-over-bottom', 'dragging');
-
-      if (!draggedWp || draggedWp.type !== type) {
-        draggedWp = null;
-        return;
+      function clearHighlights() {
+        if (lastHighlightedRow) {
+          lastHighlightedRow.classList.remove('drag-over-top', 'drag-over-bottom');
+          lastHighlightedRow = null;
+        }
       }
 
-      const fromIdx = draggedWp.index;
-      draggedWp = null;
+      function activateDragVisuals() {
+        hasMoved = true;
+        document.body.style.cursor = 'grabbing';
+        sourceRow.classList.add('dragging');
+        container.classList.add('container-drag-over');
 
-      let toIdx = targetIdx;
-      if (targetIdx > fromIdx) {
-        toIdx = isAfter ? targetIdx : targetIdx - 1;
-      } else if (targetIdx < fromIdx) {
-        toIdx = isAfter ? targetIdx + 1 : targetIdx;
+        ghostEl = sourceRow.cloneNode(true);
+        ghostEl.classList.remove('dragging');
+        ghostEl.classList.add('wp-drag-ghost');
+        ghostEl.style.width = `${sourceRect.width}px`;
+        ghostEl.style.height = `${sourceRect.height}px`;
+        ghostEl.style.transform = `translate3d(${latestClientX - grabOffsetX}px, ${latestClientY - grabOffsetY}px, 0)`;
+        document.body.appendChild(ghostEl);
       }
 
-      const wps = type === 'approach' ? currentApproachWps : currentRetreatWps;
-      toIdx = Math.max(0, Math.min(wps.length - 1, toIdx));
-
-      if (fromIdx === toIdx) {
-        renderWaypointsList(type, wps);
-        return;
+      function computeToIdx(targetIdx, isAfter) {
+        let toIdx = targetIdx;
+        if (targetIdx > fromIdx) {
+          toIdx = isAfter ? targetIdx : targetIdx - 1;
+        } else if (targetIdx < fromIdx) {
+          toIdx = isAfter ? targetIdx + 1 : targetIdx;
+        }
+        return Math.max(0, Math.min(rows.length - 1, toIdx));
       }
 
-      const [movedItem] = wps.splice(fromIdx, 1);
-      wps.splice(toIdx, 0, movedItem);
+      function updateDragVisuals() {
+        rafId = null;
+        if (!hasMoved) return;
 
-      if (editingWaypoint && editingWaypoint.type === type) {
-        editingWaypoint = null;
+        if (ghostEl) {
+          ghostEl.style.transform = `translate3d(${latestClientX - grabOffsetX}px, ${latestClientY - grabOffsetY}px, 0)`;
+        }
+
+        let bestIdx = rows.length - 1;
+        let isAfter = true;
+
+        if (latestClientY < rows[0].getBoundingClientRect().top) {
+          bestIdx = 0;
+          isAfter = false;
+        } else {
+          for (let i = 0; i < rows.length; i++) {
+            const rect = rows[i].getBoundingClientRect();
+            const midY = rect.top + rect.height / 2;
+            if (latestClientY < midY) {
+              bestIdx = i;
+              isAfter = false;
+              break;
+            }
+            if (latestClientY <= rect.bottom) {
+              bestIdx = i;
+              isAfter = true;
+              break;
+            }
+          }
+        }
+
+        if (bestIdx !== currentTargetIdx || isAfter !== currentIsAfter || !lastHighlightedRow) {
+          clearHighlights();
+          currentTargetIdx = bestIdx;
+          currentIsAfter = isAfter;
+          const targetRow = rows[bestIdx];
+          if (targetRow && computeToIdx(bestIdx, isAfter) !== fromIdx) {
+            targetRow.classList.add(isAfter ? 'drag-over-bottom' : 'drag-over-top');
+            lastHighlightedRow = targetRow;
+          }
+        }
       }
 
-      await syncWaypoints(true);
-      showToast(`${type === 'approach' ? 'Approach' : 'Retreat'} WP #${fromIdx + 1} moved to #${toIdx + 1} and saved!`);
-    }
+      function onPointerMove(e) {
+        latestClientX = e.clientX;
+        latestClientY = e.clientY;
 
-    function handleWpContainerDragOver(event, type) {
-      if (!draggedWp || draggedWp.type !== type) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'move';
-      const container = document.getElementById(type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list');
-      if (container) container.classList.add('container-drag-over');
-    }
+        if (!hasMoved) {
+          if (Math.hypot(latestClientX - startX, latestClientY - startY) < 6) {
+            return;
+          }
+          activateDragVisuals();
+        }
 
-    function handleWpContainerDragLeave(event, type) {
-      const container = document.getElementById(type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list');
-      if (container && (!event.relatedTarget || !container.contains(event.relatedTarget))) {
+        if (rafId === null) {
+          rafId = requestAnimationFrame(updateDragVisuals);
+        }
+      }
+
+      async function onPointerUp() {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+        if (rafId !== null) cancelAnimationFrame(rafId);
+
+        document.body.style.cursor = '';
+        if (ghostEl && ghostEl.parentNode) {
+          ghostEl.parentNode.removeChild(ghostEl);
+        }
+        sourceRow.classList.remove('dragging');
         container.classList.remove('container-drag-over');
-      }
-    }
+        clearHighlights();
+        _activePointerDrag = null;
 
-    async function handleWpContainerDrop(event, type) {
-      const container = document.getElementById(type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list');
-      if (container) container.classList.remove('container-drag-over');
-      if (!draggedWp || draggedWp.type !== type) return;
+        if (!hasMoved) return;
 
-      if (event.target.closest('.wp-item-row')) return;
+        _suppressWpClickUntil = Date.now() + 300;
 
-      event.preventDefault();
-      event.stopPropagation();
-      const fromIdx = draggedWp.index;
-      draggedWp = null;
+        const toIdx = computeToIdx(currentTargetIdx, currentIsAfter);
 
-      const wps = type === 'approach' ? currentApproachWps : currentRetreatWps;
-      if (fromIdx === wps.length - 1) return;
-
-      const [movedItem] = wps.splice(fromIdx, 1);
-      wps.push(movedItem);
-      if (editingWaypoint && editingWaypoint.type === type) {
-        editingWaypoint = null;
+        if (toIdx !== fromIdx) {
+          await onReorder(fromIdx, toIdx);
+        }
       }
 
-      await syncWaypoints(true);
-      showToast(`${type === 'approach' ? 'Approach' : 'Retreat'} WP #${fromIdx + 1} moved to end (#${wps.length}) and saved!`);
+      _activePointerDrag = { containerId, fromIdx };
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
     }
 
-    function handleWpDragEnd(event) {
-      draggedWp = null;
-      document.querySelectorAll('.wp-item-row').forEach(el => {
-        el.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
-      });
-      document.querySelectorAll('.wps-table-container').forEach(el => {
-        el.classList.remove('container-drag-over');
+    function startWpPointerDrag(event, type, idx) {
+      if (editingWaypoint) return;
+      const containerId = type === 'approach' ? 'approach-wps-list' : 'retreat-wps-list';
+      _startListPointerDrag(event, containerId, idx, async (fromIdx, toIdx) => {
+        const wps = type === 'approach' ? currentApproachWps : currentRetreatWps;
+        const [movedItem] = wps.splice(fromIdx, 1);
+        wps.splice(toIdx, 0, movedItem);
+        await syncWaypoints(true);
+        showToast(`${type === 'approach' ? 'Approach' : 'Retreat'} WP #${fromIdx + 1} moved to #${toIdx + 1} and saved!`);
       });
     }
 
@@ -7467,14 +8040,9 @@ INDEX_HTML = """<!DOCTYPE html>
         if (!isEditing) {
           return `
             <div class="wp-item-row"
-                 draggable="true"
                  data-type="${type}"
                  data-index="${idx}"
-                 ondragstart="handleWpDragStart(event, '${type}', ${idx})"
-                 ondragover="handleWpDragOver(event, '${type}', ${idx})"
-                 ondragleave="handleWpDragLeave(event)"
-                 ondrop="handleWpDrop(event, '${type}', ${idx})"
-                 ondragend="handleWpDragEnd(event)"
+                 onpointerdown="startWpPointerDrag(event, '${type}', ${idx})"
                  onclick="openEditWaypoint('${type}', ${idx}, event)"
                  title="Hold and drag to reorder | Click to quick modify waypoint #${idx + 1}">
               <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
@@ -7690,6 +8258,8 @@ INDEX_HTML = """<!DOCTYPE html>
     // ==========================================
     let currentFixedWps = [];
     let fixedDragIndex = null;
+    let editingFixedWaypoint = null; // number (index) | null
+    let editingFixedWaypointBackup = null; // pre-edit snapshot for Cancel revert
 
     function toggleFixedWpForceField() {
       const gripEl = document.getElementById('fixed-wp-grip');
@@ -7727,6 +8297,8 @@ INDEX_HTML = """<!DOCTYPE html>
 
     async function loadFixedWaypoints() {
       try {
+        editingFixedWaypoint = null;
+        editingFixedWaypointBackup = null;
         const res = await fetch('/api/waypoints');
         const data = await res.json();
         currentFixedWps = data.fixed_sequence || [];
@@ -7752,6 +8324,83 @@ INDEX_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function openEditFixedWaypoint(idx, evt) {
+      if (Date.now() < _suppressWpClickUntil) return;
+      if (evt && evt.target && (evt.target.closest('.queue-item-remove') || evt.target.closest('.wp-drag-handle'))) return;
+      if (!currentFixedWps || !currentFixedWps[idx]) return;
+      if (editingFixedWaypoint !== null && editingFixedWaypoint !== idx && currentFixedWps[editingFixedWaypoint]) {
+        applyFixedWaypointEdits(editingFixedWaypoint);
+        await syncFixedWaypoints(true);
+      }
+      editingFixedWaypoint = idx;
+      editingFixedWaypointBackup = JSON.parse(JSON.stringify(currentFixedWps[idx]));
+      renderFixedWaypointsList();
+      updateFixedTotalDuration();
+    }
+
+    async function closeEditFixedWaypoint(evt, save = true) {
+      if (evt) evt.stopPropagation();
+      const targetIdx = editingFixedWaypoint;
+      if (targetIdx === null) return;
+
+      if (save && currentFixedWps[targetIdx]) {
+        applyFixedWaypointEdits(targetIdx);
+        editingFixedWaypoint = null;
+        editingFixedWaypointBackup = null;
+        renderFixedWaypointsList();
+        updateFixedTotalDuration();
+        await syncFixedWaypoints(true);
+        showToast(`Fixed Waypoint #${targetIdx + 1} updated and saved!`);
+      } else {
+        if (editingFixedWaypointBackup !== null && currentFixedWps[targetIdx]) {
+          currentFixedWps[targetIdx] = editingFixedWaypointBackup;
+        }
+        editingFixedWaypoint = null;
+        editingFixedWaypointBackup = null;
+        renderFixedWaypointsList();
+        updateFixedTotalDuration();
+      }
+    }
+
+    function applyFixedWaypointEdits(idx) {
+      if (!currentFixedWps || !currentFixedWps[idx]) return;
+      const wp = currentFixedWps[idx];
+      const readFloat = (id, fallback) => {
+        const el = document.getElementById(id);
+        if (!el) return fallback;
+        const val = parseFloat(el.value);
+        return Number.isNaN(val) ? fallback : val;
+      };
+
+      wp.x = readFloat('edit-fixed-wp-x', wp.x ?? 0.35);
+      wp.y = readFloat('edit-fixed-wp-y', wp.y ?? 0.0);
+      wp.z = readFloat('edit-fixed-wp-z', wp.z ?? 0.28);
+      wp.roll = readFloat('edit-fixed-wp-roll', wp.roll ?? 0.0);
+      wp.pitch = readFloat('edit-fixed-wp-pitch', wp.pitch ?? 0.70);
+      wp.yaw = readFloat('edit-fixed-wp-yaw', wp.yaw ?? 0.0);
+      wp.duration = Math.max(0.1, readFloat('edit-fixed-wp-dur', wp.duration ?? 2.0));
+
+      const elGrip = document.getElementById('edit-fixed-wp-grip');
+      const elForceBox = document.getElementById('edit-fixed-wp-force-box');
+      if (elGrip) {
+        const gripVal = elGrip.value || null;
+        wp.gripper = gripVal;
+        if (elForceBox) {
+          elForceBox.style.display = (gripVal === 'close') ? 'flex' : 'none';
+        }
+        if (gripVal === 'close') {
+          wp.gripper_force = readFloat('edit-fixed-wp-force', wp.gripper_force ?? 1.2);
+        } else {
+          wp.gripper_force = null;
+        }
+      }
+      updateFixedTotalDuration();
+    }
+
+    async function saveEditFixedWaypoint(idx, evt) {
+      await closeEditFixedWaypoint(evt, true);
+    }
+
     function renderFixedWaypointsList() {
       const container = document.getElementById('fixed-wps-list');
       if (!container) return;
@@ -7761,8 +8410,8 @@ INDEX_HTML = """<!DOCTYPE html>
         return;
       }
 
-      let html = '';
-      currentFixedWps.forEach((wp, idx) => {
+      container.innerHTML = currentFixedWps.map((wp, idx) => {
+        const isEditing = editingFixedWaypoint === idx;
         const x = wp.x !== undefined ? parseFloat(wp.x).toFixed(3) : '0.350';
         const y = wp.y !== undefined ? parseFloat(wp.y).toFixed(3) : '0.000';
         const z = wp.z !== undefined ? parseFloat(wp.z).toFixed(3) : '0.280';
@@ -7779,67 +8428,114 @@ INDEX_HTML = """<!DOCTYPE html>
           gripBadge = `<span class="wp-badge" style="background:rgba(234, 179, 8, 0.15); color:#eab308;">Close (${force})</span>`;
         }
 
-        html += `
-          <div class="wp-item-row" draggable="true"
-               ondragstart="handleFixedWpDragStart(event, ${idx})"
-               ondragover="handleFixedWpDragOver(event, ${idx})"
-               ondrop="handleFixedWpDrop(event, ${idx})"
-               ondragend="handleFixedWpDragEnd(event)"
-               title="Drag to reorder waypoint #${idx + 1}">
-            <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
-              <span class="wp-drag-handle" title="Hold and drag up/down to reorder" onclick="event.stopPropagation()">:::</span>
-              <div class="wp-item-desc" style="flex:1; min-width:0;">
-                <div><strong>#${idx + 1}</strong> <span class="wp-badge" style="background:rgba(10, 132, 255, 0.15); color:#38bdf8;">Cartesian</span> <span style="font-family:monospace; color:#38bdf8;">(${x}, ${y}, ${z})</span></div>
-                <div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">
-                  RPY: (${roll}, ${pitch}, ${yaw}) | <span class="wp-badge" style="background:rgba(167, 139, 250, 0.15); color:#a78bfa;">${dur}s</span> ${gripBadge}
+        if (!isEditing) {
+          return `
+            <div class="wp-item-row"
+                 data-index="${idx}"
+                 onpointerdown="startFixedWpPointerDrag(event, ${idx})"
+                 onclick="openEditFixedWaypoint(${idx}, event)"
+                 title="Hold and drag to reorder | Click to quick modify waypoint #${idx + 1}">
+              <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
+                <span class="wp-drag-handle" title="Hold and drag up/down to reorder" onclick="event.stopPropagation()">:::</span>
+                <div class="wp-item-desc" style="flex:1; min-width:0;">
+                  <div><strong>#${idx + 1}</strong> <span class="wp-badge" style="background:rgba(10, 132, 255, 0.15); color:#38bdf8;">Cartesian</span> <span style="font-family:monospace; color:#38bdf8;">(${x}, ${y}, ${z})</span></div>
+                  <div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">
+                    RPY: (${roll}, ${pitch}, ${yaw}) | <span class="wp-badge" style="background:rgba(167, 139, 250, 0.15); color:#a78bfa;">${dur}s</span> ${gripBadge}
+                  </div>
                 </div>
               </div>
+              <button class="queue-item-remove" onclick="removeFixedWaypoint(${idx}, event)" title="Remove waypoint">X</button>
             </div>
-            <button class="queue-item-remove" onclick="removeFixedWaypoint(${idx}, event)" title="Remove waypoint">X</button>
+          `;
+        }
+
+        const upDisabledStyle = idx === 0 ? 'opacity:0.35;cursor:not-allowed;' : '';
+        const downDisabledStyle = idx === currentFixedWps.length - 1 ? 'opacity:0.35;cursor:not-allowed;' : '';
+        return `
+          <div class="wp-item-row wp-item-editing" onclick="event.stopPropagation()">
+            <div style="display:flex; justify-content:space-between; align-items:center; width:100%; border-bottom:1px solid rgba(255,255,255,0.08); padding-bottom:6px;">
+              <div style="display:flex; align-items:center; gap:8px;">
+                <strong style="color:var(--text); font-size:0.88rem;">#${idx + 1}</strong>
+                <span class="wp-badge" style="background:rgba(10, 132, 255, 0.15); color:#38bdf8;">Cartesian</span>
+                <span style="font-size:0.72rem; color:#38bdf8; font-weight:600; text-transform:uppercase; letter-spacing:0.5px;">Quick Modify</span>
+              </div>
+              <button class="wp-edit-close-btn" onclick="closeEditFixedWaypoint(event, true)" title="Exit and save changes">✕</button>
+            </div>
+
+            <div class="wp-edit-grid-3">
+              <div class="wp-inline-field"><label class="wp-inline-label">X (m)</label><input type="number" step="0.005" class="wp-inline-input" id="edit-fixed-wp-x" value="${wp.x ?? 0.35}" oninput="applyFixedWaypointEdits(${idx})"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Y (m)</label><input type="number" step="0.005" class="wp-inline-input" id="edit-fixed-wp-y" value="${wp.y ?? 0.0}" oninput="applyFixedWaypointEdits(${idx})"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Z (m)</label><input type="number" step="0.005" class="wp-inline-input" id="edit-fixed-wp-z" value="${wp.z ?? 0.28}" oninput="applyFixedWaypointEdits(${idx})"></div>
+            </div>
+
+            <div class="wp-edit-grid-3">
+              <div class="wp-inline-field"><label class="wp-inline-label">Roll (rad)</label><input type="number" step="0.05" class="wp-inline-input" id="edit-fixed-wp-roll" value="${wp.roll ?? 0.0}" oninput="applyFixedWaypointEdits(${idx})"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Pitch (rad)</label><input type="number" step="0.05" class="wp-inline-input" id="edit-fixed-wp-pitch" value="${wp.pitch ?? 0.70}" oninput="applyFixedWaypointEdits(${idx})"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Yaw (rad)</label><input type="number" step="0.05" class="wp-inline-input" id="edit-fixed-wp-yaw" value="${wp.yaw ?? 0.0}" oninput="applyFixedWaypointEdits(${idx})"></div>
+            </div>
+
+            <div class="wp-edit-grid-3">
+              <div class="wp-inline-field">
+                <label class="wp-inline-label">Duration (s)</label>
+                <input type="number" step="0.1" min="0.1" class="wp-inline-input" id="edit-fixed-wp-dur" value="${wp.duration ?? 2.0}" oninput="applyFixedWaypointEdits(${idx})">
+              </div>
+              <div class="wp-inline-field">
+                <label class="wp-inline-label">Gripper</label>
+                <select class="wp-inline-select" id="edit-fixed-wp-grip" onchange="applyFixedWaypointEdits(${idx})">
+                  <option value="" ${!wp.gripper ? 'selected' : ''}>None (keep)</option>
+                  <option value="open" ${wp.gripper === 'open' ? 'selected' : ''}>Open</option>
+                  <option value="close" ${wp.gripper === 'close' ? 'selected' : ''}>Close (Force)</option>
+                </select>
+              </div>
+              <div class="wp-inline-field" id="edit-fixed-wp-force-box" style="display:${wp.gripper === 'close' ? 'flex' : 'none'};">
+                <label class="wp-inline-label">Force (Nm)</label>
+                <input type="number" step="0.1" min="0.1" max="2.0" class="wp-inline-input" id="edit-fixed-wp-force" value="${wp.gripper_force ?? 1.2}" oninput="applyFixedWaypointEdits(${idx})">
+              </div>
+            </div>
+
+            <div style="display:flex; justify-content:space-between; align-items:center; width:100%; padding-top:8px; border-top:1px solid rgba(255,255,255,0.06); margin-top:2px; flex-wrap:wrap; gap:6px;">
+              <div style="display:flex; gap:6px;">
+                <button type="button" class="wp-edit-btn-danger" onclick="removeFixedWaypoint(${idx}, event)">Delete Waypoint</button>
+                <button type="button" class="btn-sm" style="background:var(--card-bg-elevated); color:var(--text-muted); border:1px solid var(--card-border); ${upDisabledStyle}" onclick="moveFixedWaypoint(${idx}, -1, event)" ${idx === 0 ? 'disabled' : ''} title="Move up in execution order">Move Up</button>
+                <button type="button" class="btn-sm" style="background:var(--card-bg-elevated); color:var(--text-muted); border:1px solid var(--card-border); ${downDisabledStyle}" onclick="moveFixedWaypoint(${idx}, 1, event)" ${idx === currentFixedWps.length - 1 ? 'disabled' : ''} title="Move down in execution order">Move Down</button>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button type="button" class="btn-sm" style="background:var(--card-bg-elevated); color:var(--text-muted); border:1px solid var(--card-border);" onclick="closeEditFixedWaypoint(event, false)">Cancel</button>
+                <button type="button" class="btn-sm" style="background:var(--primary); color:#ffffff; border:1px solid rgba(255,255,255,0.2); font-weight:600;" onclick="saveEditFixedWaypoint(${idx}, event)">Save Changes</button>
+              </div>
+            </div>
           </div>
         `;
+      }).join('');
+    }
+
+    function startFixedWpPointerDrag(event, idx) {
+      if (editingFixedWaypoint !== null) return;
+      _startListPointerDrag(event, 'fixed-wps-list', idx, async (fromIdx, toIdx) => {
+        const [movedItem] = currentFixedWps.splice(fromIdx, 1);
+        currentFixedWps.splice(toIdx, 0, movedItem);
+        editingFixedWaypoint = null;
+        editingFixedWaypointBackup = null;
+        renderFixedWaypointsList();
+        updateFixedTotalDuration();
+        await syncFixedWaypoints(true);
+        showToast(`Fixed WP #${fromIdx + 1} moved to #${toIdx + 1} and saved!`);
       });
-
-      container.innerHTML = html;
     }
 
-    function handleFixedWpDragStart(event, idx) {
-      fixedDragIndex = idx;
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', JSON.stringify({ index: idx }));
-      const target = event.currentTarget;
-      setTimeout(() => { if (target) target.classList.add('dragging'); }, 0);
-    }
-
-    function handleFixedWpDragOver(event, idx) {
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'move';
-    }
-
-    async function handleFixedWpDrop(event, targetIdx) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (fixedDragIndex === null || fixedDragIndex === targetIdx) return;
-      const [item] = currentFixedWps.splice(fixedDragIndex, 1);
-      currentFixedWps.splice(targetIdx, 0, item);
-      fixedDragIndex = null;
+    async function moveFixedWaypoint(idx, delta, evt) {
+      if (evt) evt.stopPropagation();
+      const newIdx = idx + delta;
+      if (newIdx < 0 || newIdx >= currentFixedWps.length) return;
+      const [item] = currentFixedWps.splice(idx, 1);
+      currentFixedWps.splice(newIdx, 0, item);
+      if (editingFixedWaypoint === idx) {
+        editingFixedWaypoint = newIdx;
+      }
       renderFixedWaypointsList();
       updateFixedTotalDuration();
       await syncFixedWaypoints(true);
-      showToast(`Waypoint reordered to position #${targetIdx + 1}!`);
-    }
-
-    function handleFixedWpDragEnd(event) {
-      fixedDragIndex = null;
-      document.querySelectorAll('#fixed-wps-list .wp-item-row').forEach(row => row.classList.remove('dragging'));
-    }
-
-    function handleFixedWpContainerDragOver(event) {
-      event.preventDefault();
-    }
-    function handleFixedWpContainerDragLeave(event) {}
-    function handleFixedWpContainerDrop(event) {
-      event.preventDefault();
+      showToast(`Fixed WP #${idx + 1} moved to #${newIdx + 1} and saved!`);
     }
 
     async function addFixedWaypoint() {
@@ -7874,6 +8570,14 @@ INDEX_HTML = """<!DOCTYPE html>
 
     async function removeFixedWaypoint(idx, evt) {
       if (evt) evt.stopPropagation();
+      if (editingFixedWaypoint !== null) {
+        if (editingFixedWaypoint === idx) {
+          editingFixedWaypoint = null;
+          editingFixedWaypointBackup = null;
+        } else if (editingFixedWaypoint > idx) {
+          editingFixedWaypoint--;
+        }
+      }
       currentFixedWps.splice(idx, 1);
       await syncFixedWaypoints(true);
       renderFixedWaypointsList();
@@ -8185,8 +8889,8 @@ INDEX_HTML = """<!DOCTYPE html>
 
     async function testGripperWidth() {
       const widthVal = parseFloat(document.getElementById('cfg-gripper-ready-open').value);
-      if (isNaN(widthVal) || widthVal < 0 || widthVal > 0.09) {
-        alert("Please enter a valid gripper width between 0.0 and 0.09 meters (e.g. 0.055).");
+      if (isNaN(widthVal) || widthVal < 0 || widthVal > 0.096) {
+        alert("Please enter a valid gripper width between 0.0 and 0.096 meters (e.g. 0.055).");
         return;
       }
       try {
@@ -8212,6 +8916,146 @@ INDEX_HTML = """<!DOCTYPE html>
       t.style.display = 'block';
       setTimeout(() => { t.style.display = 'none'; }, 2500);
     }
+
+    // --------------------------------------------------------------------------
+    // CAMERA SCANNER & TEST PREVIEW LOGIC
+    // --------------------------------------------------------------------------
+    let isScanningCameras = false;
+
+    function openCameraScannerModal() {
+      const modal = document.getElementById('cam-scanner-modal');
+      if (modal) {
+        modal.classList.add('active');
+        refreshCameraScannerList();
+      }
+    }
+
+    function closeCameraScannerModal() {
+      const modal = document.getElementById('cam-scanner-modal');
+      if (modal) {
+        modal.classList.remove('active');
+      }
+    }
+
+    function onCamModalBackdropClick(event) {
+      if (event.target && event.target.id === 'cam-scanner-modal') {
+        closeCameraScannerModal();
+      }
+    }
+
+    async function refreshCameraScannerList() {
+      if (isScanningCameras) return;
+      isScanningCameras = true;
+      const bodyEl = document.getElementById('cam-scanner-body');
+      const infoEl = document.getElementById('cam-scanner-info');
+      if (bodyEl) {
+        bodyEl.innerHTML = `
+          <div style="text-align: center; padding: 48px 20px; color: var(--text-muted);">
+            <div style="font-size: 0.95rem; font-weight: 500; margin-bottom: 6px; color: var(--text-primary);">Scanning V4L2 Video Devices...</div>
+            <div style="font-size: 0.78rem; color: var(--text-faint);">Querying hardware interfaces and video capture capabilities</div>
+          </div>
+        `;
+      }
+
+      try {
+        const res = await fetch('/api/system/cameras');
+        const data = await res.json();
+        const cameras = data.cameras || [];
+        const activeId = String(data.active_camera_id ?? '');
+
+        if (!bodyEl) return;
+
+        if (cameras.length === 0) {
+          bodyEl.innerHTML = `
+            <div style="text-align: center; padding: 48px 20px; color: var(--text-muted);">
+              <div style="font-size: 0.95rem; font-weight: 600; color: var(--text-primary); margin-bottom: 6px;">No V4L2 Video Capture Devices Found</div>
+              <div style="font-size: 0.8rem; color: var(--text-faint); max-width: 440px; margin: 0 auto 16px;">
+                Verify camera USB cables are connected and you have permissions to access /dev/video* devices.
+              </div>
+              <button type="button" class="btn-sm" onclick="refreshCameraScannerList()" style="background: var(--card-bg-elevated); color: var(--text-primary);">Retry Scan</button>
+            </div>
+          `;
+          if (infoEl) infoEl.innerText = "0 devices detected";
+          return;
+        }
+
+        if (infoEl) infoEl.innerText = `Detected ${cameras.length} V4L2 capture device(s)`;
+
+        let cardsHtml = '<div class="camera-cards-grid">';
+        for (const cam of cameras) {
+          const isActive = cam.is_active || String(cam.index) === activeId || cam.device === activeId;
+          const activeBadge = isActive
+            ? '<span class="status-badge status-live" style="font-size: 0.68rem; padding: 2px 8px;">ACTIVE IN STATION</span>'
+            : '';
+          const previewUrl = `/api/system/camera_preview?device=${encodeURIComponent(cam.device)}&t=${Date.now()}`;
+          const safeDevId = `cam-preview-${cam.index}`;
+
+          cardsHtml += `
+            <div class="camera-card ${isActive ? 'active-camera' : ''}">
+              <div class="camera-card-header">
+                <div style="flex: 1; min-width: 0;">
+                  <div class="camera-card-name" title="${cam.name}">${cam.name}</div>
+                  <div class="camera-card-path">Node: ${cam.device} | Index: ${cam.index}</div>
+                </div>
+                ${activeBadge}
+              </div>
+              <div class="camera-card-preview">
+                <img id="${safeDevId}" class="camera-card-img" src="${previewUrl}" alt="Test view for ${cam.device}" loading="lazy" onerror="this.onerror=null; this.src='/api/system/camera_preview?device=${encodeURIComponent(cam.device)}&t=' + Date.now();">
+              </div>
+              <div class="camera-card-footer">
+                <div style="display: flex; gap: 6px;">
+                  <button type="button" class="btn-sm" onclick="refreshSingleCamPreview('${safeDevId}', '${cam.device}')" style="background: var(--card-bg); color: var(--text-muted); border: 1px solid var(--card-border);" title="Reload test snapshot">
+                    Refresh View
+                  </button>
+                </div>
+                <button type="button" class="btn-sm btn-save-cfg" onclick="selectCameraForConfig(${cam.index}, '${cam.device}')" style="margin-top: 0; padding: 5px 14px; font-size: 0.8rem;">
+                  Use ID ${cam.index}
+                </button>
+              </div>
+            </div>
+          `;
+        }
+        cardsHtml += '</div>';
+        bodyEl.innerHTML = cardsHtml;
+      } catch (err) {
+        if (bodyEl) {
+          bodyEl.innerHTML = `
+            <div style="text-align: center; padding: 36px 20px; color: var(--danger);">
+              <div style="font-weight: 600; margin-bottom: 6px;">Failed to scan devices</div>
+              <div style="font-size: 0.8rem; color: var(--text-faint); margin-bottom: 12px;">${err}</div>
+              <button type="button" class="btn-sm" onclick="refreshCameraScannerList()">Retry</button>
+            </div>
+          `;
+        }
+      } finally {
+        isScanningCameras = false;
+      }
+    }
+
+    function refreshSingleCamPreview(imgId, devicePath) {
+      const img = document.getElementById(imgId);
+      if (img) {
+        img.src = `/api/system/camera_preview?device=${encodeURIComponent(devicePath)}&t=${Date.now()}`;
+      }
+    }
+
+    function selectCameraForConfig(camIndex, devPath) {
+      const input = document.getElementById('cfg-cam-id');
+      const chosenVal = (camIndex !== undefined && camIndex !== null && camIndex >= 0) ? camIndex : devPath;
+      if (input) {
+        input.value = chosenVal;
+        input.dispatchEvent(new Event('change'));
+        input.dispatchEvent(new Event('blur'));
+      }
+      showToast(`Selected Camera ID ${chosenVal} (${devPath})`);
+      closeCameraScannerModal();
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeCameraScannerModal();
+      }
+    });
 
     // --------------------------------------------------------------------------
     // TEACH & RECORD MODE LOGIC
@@ -8306,10 +9150,18 @@ INDEX_HTML = """<!DOCTYPE html>
           }
         }
 
-        // Update Gripper Display
+        // Update Gripper Display & J7 Slider (avoid overwriting thumb while dragging)
         const gripEl = document.getElementById('teach-gripper-display');
         if (gripEl && data.gripper_width_cm !== undefined) {
-          gripEl.innerText = `Gripper: ${data.gripper_width_cm} cm`;
+          const mmTxt = data.gripper_width_mm !== undefined ? ` (${Math.round(data.gripper_width_mm)} mm)` : '';
+          gripEl.innerText = `Gripper: ${data.gripper_width_cm} cm${mmTxt}`;
+        }
+        if (!isDraggingJ7Slider && (Date.now() - j7LastInteractionAt) > 800 && data.gripper_width_mm !== undefined) {
+          const clampedMm = Math.max(0, Math.min(96, Math.round(Number(data.gripper_width_mm))));
+          const sliderEl = document.getElementById('teach-j7-slider');
+          const readoutEl = document.getElementById('teach-j7-readout');
+          if (sliderEl) sliderEl.value = clampedMm;
+          if (readoutEl) readoutEl.innerText = `${clampedMm} mm`;
         }
 
         // Update Alternate Mode Summary
@@ -8416,6 +9268,101 @@ INDEX_HTML = """<!DOCTYPE html>
       } catch (err) {
         showToast('Error toggling teach mode');
       }
+    }
+
+    // --------------------------------------------------------------------------
+    // J7 GRIPPER SLIDER CONTROL LOGIC (0 - 96 MM)
+    // --------------------------------------------------------------------------
+    let isDraggingJ7Slider = false;
+    let j7LastInteractionAt = 0;
+    let j7LastSentAt = 0;
+    let j7PendingTimer = null;
+    let j7PendingWidthMm = null;
+    let j7LastErrorToastAt = 0;
+
+    async function sendJ7GripperWidth(widthMm, showFeedbackToast = false) {
+      const clampedMm = Math.max(0, Math.min(96, Math.round(Number(widthMm) || 0)));
+      try {
+        const res = await fetch('/api/teach/gripper', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action: 'set_gripper', width_mm: clampedMm }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          const now = Date.now();
+          if (now - j7LastErrorToastAt > 1500) {
+            j7LastErrorToastAt = now;
+            showToast(data.error || 'Enable robot or start Teach Mode to command J7 gripper');
+          }
+          return false;
+        }
+        const gripEl = document.getElementById('teach-gripper-display');
+        if (gripEl && data.width_mm !== undefined) {
+          const cmVal = (Number(data.width_mm) / 10.0).toFixed(2);
+          gripEl.innerText = `Gripper: ${cmVal} cm (${Math.round(data.width_mm)} mm)`;
+        }
+        if (showFeedbackToast) {
+          showToast(`J7 Gripper -> ${Math.round(data.width_mm ?? clampedMm)} mm`);
+        }
+        return true;
+      } catch (err) {
+        return false;
+      }
+    }
+
+    function onJ7GripperInput(valMm) {
+      const clampedMm = Math.max(0, Math.min(96, Math.round(Number(valMm) || 0)));
+      isDraggingJ7Slider = true;
+      j7LastInteractionAt = Date.now();
+      const readoutEl = document.getElementById('teach-j7-readout');
+      if (readoutEl) readoutEl.innerText = `${clampedMm} mm`;
+
+      j7PendingWidthMm = clampedMm;
+      const now = Date.now();
+      const throttleMs = 80;
+      if (now - j7LastSentAt >= throttleMs) {
+        j7LastSentAt = now;
+        if (j7PendingTimer) {
+          clearTimeout(j7PendingTimer);
+          j7PendingTimer = null;
+        }
+        sendJ7GripperWidth(clampedMm, false);
+      } else if (!j7PendingTimer) {
+        j7PendingTimer = setTimeout(() => {
+          j7PendingTimer = null;
+          j7LastSentAt = Date.now();
+          if (j7PendingWidthMm !== null) {
+            sendJ7GripperWidth(j7PendingWidthMm, false);
+          }
+        }, throttleMs);
+      }
+    }
+
+    function onJ7GripperCommit(valMm) {
+      const clampedMm = Math.max(0, Math.min(96, Math.round(Number(valMm) || 0)));
+      j7LastInteractionAt = Date.now();
+      if (j7PendingTimer) {
+        clearTimeout(j7PendingTimer);
+        j7PendingTimer = null;
+      }
+      j7PendingWidthMm = null;
+      j7LastSentAt = Date.now();
+      const readoutEl = document.getElementById('teach-j7-readout');
+      if (readoutEl) readoutEl.innerText = `${clampedMm} mm`;
+      sendJ7GripperWidth(clampedMm, true).finally(() => {
+        setTimeout(() => { isDraggingJ7Slider = false; }, 250);
+      });
+    }
+
+    function setJ7GripperPreset(widthMm) {
+      const clampedMm = Math.max(0, Math.min(96, Math.round(Number(widthMm) || 0)));
+      j7LastInteractionAt = Date.now();
+      const sliderEl = document.getElementById('teach-j7-slider');
+      const readoutEl = document.getElementById('teach-j7-readout');
+      if (sliderEl) sliderEl.value = clampedMm;
+      if (readoutEl) readoutEl.innerText = `${clampedMm} mm`;
+      sendJ7GripperWidth(clampedMm, true);
     }
 
     async function recordTeachPose() {
@@ -9249,9 +10196,12 @@ def make_app(state: SystemState, robot_worker: RobotWorker) -> tornado.web.Appli
             (r"/api/action", ActionApiHandler),
             (r"/api/waypoints", WaypointsApiHandler),
             (r"/api/config", ConfigApiHandler),
+            (r"/api/system/cameras", SystemCamerasApiHandler),
+            (r"/api/system/camera_preview", SystemCameraPreviewHandler),
             (r"/api/teach", TeachApiHandler),
             (r"/api/teach/pose", TeachApiHandler),
             (r"/api/teach/mode", TeachApiHandler),
+            (r"/api/teach/gripper", TeachApiHandler),
             (r"/api/teach/stage", TeachApiHandler),
             (r"/api/teach/commit", TeachApiHandler),
             (r"/api/calib/overlay", CalibOverlayApiHandler),

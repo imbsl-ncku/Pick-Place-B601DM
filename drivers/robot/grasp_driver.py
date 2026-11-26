@@ -32,7 +32,7 @@ _CAMERAWS_ROOT = Path(__file__).resolve().parents[2]
 _REBOT_REPO_NAME = "reBotArm_control_py"
 _DEFAULT_REBOT_REPO = _CAMERAWS_ROOT / "sdk" / _REBOT_REPO_NAME
 
-GRIPPER_MAX_DISTANCE_M = 0.09
+GRIPPER_MAX_DISTANCE_M = 0.096
 
 
 @dataclass(frozen=True)
@@ -204,7 +204,7 @@ class GraspDriver:
 
         selected = selected_arm_config(repo_root)
         defaults = {
-            "dm": {"angle_open": 5.0, "counterclockwise": True, "tau_max": 1.5, "close_torque": 1.0, "default_force": 0.30, "kd_close": 0.5},
+            "dm": {"angle_open": 5.4, "counterclockwise": True, "tau_max": 1.5, "close_torque": 1.0, "default_force": 0.30, "kd_close": 0.5},
             "rs": {"angle_open": 5.0, "counterclockwise": False, "tau_max": 1.5, "close_torque": 1.0, "default_force": 0.30, "kd_close": 0.5},
         }[selected.arm_type]
         gcfg = {**defaults, **((gripper_config or {}).get(selected.arm_type) or {})}
@@ -233,6 +233,11 @@ class GraspDriver:
         self._start_pos = 0.0
         self._contact_pos = 0.0
         self._hold_torque = self._default_force
+        self._auto_idle = False
+        self._pos_arrived_at: Optional[float] = None
+        self._pos_idle_deadline: Optional[float] = None
+        self._manual_arrive_tol = 0.035
+        self._manual_settle_hold_s = 0.15
         self._position_reached = True
         self._grasp_result: Optional[bool] = None
         self._last_gripper_state: Optional[tuple[float, float, float]] = None
@@ -397,12 +402,57 @@ class GraspDriver:
             raise RuntimeError("Gripper feedback is not ready")
         return state
 
-    def _set_position_target(self, target: float) -> None:
+    def distance_to_angle(self, distance_m: float) -> float:
+        """Convert linear jaw width (meters, 0..MAX_DISTANCE_M) into motor shaft angle (rad)."""
+        d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
+        raw_target = (d / self.MAX_DISTANCE_M) * self._angle_open
+        return float(np.clip(raw_target, self._open_lo, self._open_hi))
+
+    def angle_to_distance(self, pos_rad: float) -> float:
+        """Convert motor shaft angle (rad) into linear jaw opening distance (meters)."""
+        if abs(self._angle_open) < 1e-6:
+            return 0.0
+        return float(np.clip((float(pos_rad) / self._angle_open) * self.MAX_DISTANCE_M, 0.0, self.MAX_DISTANCE_M))
+
+    def get_gripper_distance_m(self) -> float:
+        """Return the current jaw opening distance in meters from cached motor feedback."""
+        pos_rad, _, _ = self.get_gripper_state()
+        return self.angle_to_distance(pos_rad)
+
+    def _set_position_target(
+        self,
+        target: float,
+        auto_idle: bool = False,
+        settle_timeout_s: float = 2.0,
+    ) -> None:
+        now = time.monotonic()
         with self._state_lock:
             self._target_pos = float(target)
             self._state = self._STATE_POSITION
+            self._auto_idle = bool(auto_idle)
+            self._pos_arrived_at = None
+            self._pos_idle_deadline = (now + float(settle_timeout_s)) if auto_idle else None
             self._position_reached = False
             self._grasp_result = None
+
+    def set_gripper_distance_nonblocking(
+        self,
+        distance_m: float,
+        auto_idle: bool = True,
+        settle_timeout_s: float = 2.0,
+    ) -> float:
+        """Queue a non-blocking jaw opening target for interactive slider control.
+
+        Updates the 500 Hz MIT target immediately so continuous slider dragging stays
+        responsive in both Station mode and Teach Mode (Gravity Compensation), and
+        relaxes back to _STATE_IDLE once settled when ``auto_idle=True``.
+        """
+        if not getattr(self._controller, "_running", False) and self._gripper_motor is None:
+            raise RuntimeError("GraspDriver gripper is not initialized; enable robot or Teach Mode first")
+        d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
+        target = self.distance_to_angle(d)
+        self._set_position_target(target, auto_idle=auto_idle, settle_timeout_s=settle_timeout_s)
+        return d
 
     def _wait_until(self, predicate, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -423,6 +473,7 @@ class GraspDriver:
     def gripper_tick(self, dt: float = 0.0) -> None:
         del dt
         pos_vel_torq = self._read_gripper_state_cached()
+        now = time.monotonic()
         with self._state_lock:
             state = self._state
             target = self._target_pos
@@ -430,7 +481,20 @@ class GraspDriver:
 
             if state == self._STATE_POSITION:
                 command = (target, 0.0, self._kp_move, self._kd_move, 0.0)
-                if pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._arrive_tol:
+                if self._auto_idle:
+                    if pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._manual_arrive_tol:
+                        self._position_reached = True
+                        if self._pos_arrived_at is None:
+                            self._pos_arrived_at = now
+                        elif (now - self._pos_arrived_at) >= self._manual_settle_hold_s:
+                            self._state = self._STATE_IDLE
+                            self._auto_idle = False
+                    else:
+                        self._pos_arrived_at = None
+                        if self._pos_idle_deadline is not None and now >= self._pos_idle_deadline:
+                            self._state = self._STATE_IDLE
+                            self._auto_idle = False
+                elif pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._arrive_tol:
                     self._position_reached = True
 
             elif state == self._STATE_CLOSING:
@@ -461,9 +525,7 @@ class GraspDriver:
 
     def open_gripper(self, distance_m: float = GRIPPER_MAX_DISTANCE_M, timeout: float = 3.0) -> None:
         self._ensure_running()
-        d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
-        raw_target = (d / self.MAX_DISTANCE_M) * self._angle_open
-        target = float(np.clip(raw_target, self._open_lo, self._open_hi))
+        target = self.distance_to_angle(distance_m)
 
         self._set_position_target(target)
         self._wait_until(self._position_done, timeout)

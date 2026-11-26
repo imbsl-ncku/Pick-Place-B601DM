@@ -106,7 +106,7 @@ class TestWebGraspGuiLogic(unittest.TestCase):
     def test_waypoints_yaml_loading_and_saving(self) -> None:
         """Verify waypoints.yaml loading, modification, and persistence."""
         self.assertTrue(self.waypoints_cfg_path.exists())
-        self.assertEqual(len(self.state.approach_waypoints), 0)
+        initial_app = len(self.state.approach_waypoints)
         self.assertGreaterEqual(len(self.state.retreat_waypoints), 2)
 
         # Test adding a temporary waypoint and saving to disk (with backup)
@@ -118,8 +118,8 @@ class TestWebGraspGuiLogic(unittest.TestCase):
 
             # Reload from disk
             self.state.reload_waypoints_from_disk()
-            self.assertEqual(len(self.state.approach_waypoints), 1)
-            self.assertEqual(self.state.approach_waypoints[0]["z"], 0.25)
+            self.assertEqual(len(self.state.approach_waypoints), initial_app + 1)
+            self.assertEqual(self.state.approach_waypoints[-1]["z"], 0.25)
         finally:
             self.waypoints_cfg_path.write_text(orig_content, encoding="utf-8")
             self.state.reload_waypoints_from_disk()
@@ -747,24 +747,45 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertIn("Quick Modify", body)
 
     def test_waypoints_drag_and_drop_reorder_elements(self) -> None:
-        """HTML includes drag-and-drop handles, drag event listeners, and reordering logic."""
+        """HTML includes pointer hold-and-drag reordering logic matching 9bab24b without row clutter."""
         res = self.fetch("/")
         self.assertEqual(res.code, 200)
         body = res.body.decode("utf-8")
-        self.assertIn("handleWpDragStart", body)
-        self.assertIn("handleWpDragOver", body)
-        self.assertIn("handleWpDragLeave", body)
-        self.assertIn("handleWpDrop", body)
-        self.assertIn("handleWpDragEnd", body)
-        self.assertIn("handleWpContainerDragOver", body)
-        self.assertIn("handleWpContainerDrop", body)
+        self.assertIn("_startListPointerDrag", body)
+        self.assertIn("startWpPointerDrag", body)
+        self.assertIn("wp-drag-ghost", body)
         self.assertIn("moveWaypoint", body)
         self.assertIn("wp-drag-handle", body)
+        self.assertNotIn("wp-move-btn", body)
         self.assertIn("drag-over-top", body)
         self.assertIn("drag-over-bottom", body)
         self.assertIn("Hold and drag to reorder", body)
         self.assertIn("Move Up", body)
         self.assertIn("Move Down", body)
+
+    def test_fixed_motion_inline_quick_edit_and_drag_reorder_elements(self) -> None:
+        """Fixed Motion tab includes inline quick-modify and full-row hold-and-drag matching Waypoints Editor."""
+        res = self.fetch("/")
+        self.assertEqual(res.code, 200)
+        body = res.body.decode("utf-8")
+        # Quick Modify hooks & fields
+        self.assertIn("openEditFixedWaypoint", body)
+        self.assertIn("closeEditFixedWaypoint", body)
+        self.assertIn("applyFixedWaypointEdits", body)
+        self.assertIn("saveEditFixedWaypoint", body)
+        self.assertIn("edit-fixed-wp-x", body)
+        self.assertIn("edit-fixed-wp-y", body)
+        self.assertIn("edit-fixed-wp-z", body)
+        self.assertIn("edit-fixed-wp-roll", body)
+        self.assertIn("edit-fixed-wp-pitch", body)
+        self.assertIn("edit-fixed-wp-yaw", body)
+        self.assertIn("edit-fixed-wp-dur", body)
+        self.assertIn("edit-fixed-wp-grip", body)
+        self.assertIn("edit-fixed-wp-force", body)
+        # Hold-and-drag & quick-edit move hooks
+        self.assertIn("startFixedWpPointerDrag", body)
+        self.assertIn("moveFixedWaypoint", body)
+        self.assertNotIn("wp-move-btn", body)
 
     def test_config_api_read_and_write(self) -> None:
         """GET and POST /api/config can read and save configuration parameters safely."""
@@ -829,6 +850,60 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
             (self.cfg_path).write_text(orig_content, encoding="utf-8")
             (self.state.waypoints_cfg_path).write_text(orig_wps, encoding="utf-8")
             self.state.reload_config()
+
+    def test_system_cameras_api(self) -> None:
+        """GET /api/system/cameras returns detected video capture nodes and active camera id."""
+        res = self.fetch("/api/system/cameras")
+        self.assertEqual(res.code, 200)
+        data = json.loads(res.body.decode("utf-8"))
+        self.assertIn("cameras", data)
+        self.assertIn("active_camera_id", data)
+        self.assertIsInstance(data["cameras"], list)
+        for cam in data["cameras"]:
+            self.assertIn("device", cam)
+            self.assertIn("index", cam)
+            self.assertIn("name", cam)
+            self.assertIn("is_active", cam)
+
+    def test_system_camera_preview_api(self) -> None:
+        """GET /api/system/camera_preview serves JPEG snapshots and graceful placeholders."""
+        # 1. Missing device query parameter returns 400
+        res_missing = self.fetch("/api/system/camera_preview")
+        self.assertEqual(res_missing.code, 400)
+
+        # 2. Non-existent device returns placeholder JPEG with 200
+        res_nonexistent = self.fetch("/api/system/camera_preview?device=999")
+        self.assertEqual(res_nonexistent.code, 200)
+        self.assertEqual(res_nonexistent.headers.get("Content-Type"), "image/jpeg")
+        # Check JPEG magic header
+        self.assertTrue(res_nonexistent.body.startswith(b"\xff\xd8"))
+
+        # 3. Active camera returns live frame snapshot
+        dummy_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        dummy_frame[:, :] = (120, 180, 240)
+        with self.state.lock:
+            self.state.latest_raw_frame = dummy_frame
+            active_id = self.state.cfg.get("camera", {}).get("id", 0)
+
+        res_active = self.fetch(f"/api/system/camera_preview?device={active_id}")
+        self.assertEqual(res_active.code, 200)
+        self.assertEqual(res_active.headers.get("Content-Type"), "image/jpeg")
+        self.assertTrue(res_active.body.startswith(b"\xff\xd8"))
+
+    def test_camera_scanner_html_and_javascript_elements(self) -> None:
+        """INDEX_HTML contains camera scanning trigger buttons, modal container, and handlers."""
+        res = self.fetch("/")
+        self.assertEqual(res.code, 200)
+        body = res.body.decode("utf-8")
+        self.assertIn("btn-scan-cameras", body)
+        self.assertIn("btn-open-cam-modal", body)
+        self.assertIn("LOOKUP & TEST CAMERAS", body)
+        self.assertIn("cam-scanner-modal", body)
+        self.assertIn("cam-scanner-body", body)
+        self.assertIn("openCameraScannerModal", body)
+        self.assertIn("closeCameraScannerModal", body)
+        self.assertIn("refreshCameraScannerList", body)
+        self.assertIn("selectCameraForConfig", body)
 
     def test_gripper_control_and_test_action(self) -> None:
         """test_gripper action is guarded by robot_enabled and commands gripper appropriately."""
@@ -1197,6 +1272,142 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertIn("commitTeachWaypoints", body)
         self.assertIn("discardTeachPose", body)
         self.assertIn("clearTeachStaging", body)
+        self.assertIn("teach-gripper-panel", body)
+        self.assertIn("teach-j7-slider", body)
+        self.assertIn("teach-j7-readout", body)
+        self.assertIn("J7 Gripper", body)
+        self.assertIn("onJ7GripperInput", body)
+        self.assertIn("onJ7GripperCommit", body)
+        self.assertIn("setJ7GripperPreset", body)
+
+    def test_teach_j7_gripper_api_and_teach_coexistence(self) -> None:
+        """POST /api/teach/gripper commands J7 in both Teach Mode and Robot Enabled mode, clamping to 0-96mm."""
+        with self.state.lock:
+            self.state.robot_enabled = False
+            self.state.teach_mode_active = False
+
+        # 1. Blocked when motors disabled and Teach Mode inactive
+        res_blocked = self.fetch(
+            "/api/teach/gripper",
+            method="POST",
+            body=json.dumps({"action": "set_gripper", "width_mm": 40}),
+            headers={"Content-Type": "application/json"},
+            raise_error=False,
+        )
+        self.assertEqual(res_blocked.code, 400)
+        self.assertFalse(json.loads(res_blocked.body.decode("utf-8"))["success"])
+
+        # 2. Allowed in Teach Mode (dry run) + clamping check
+        with self.state.lock:
+            self.state.teach_mode_active = True
+
+        res_teach = self.fetch(
+            "/api/teach/gripper",
+            method="POST",
+            body=json.dumps({"action": "set_gripper", "width_mm": 32}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(res_teach.code, 200)
+        data_teach = json.loads(res_teach.body.decode("utf-8"))
+        self.assertTrue(data_teach["success"])
+        self.assertEqual(data_teach["width_mm"], 32.0)
+        self.assertAlmostEqual(self.state.gripper_target_width_m, 0.032, places=4)
+
+        res_pose = self.fetch("/api/teach/pose")
+        pose_data = json.loads(res_pose.body.decode("utf-8"))
+        self.assertEqual(pose_data["gripper_width_mm"], 32.0)
+        self.assertAlmostEqual(pose_data["gripper_width_m"], 0.032, places=4)
+
+        res_clamp = self.fetch(
+            "/api/teach/gripper",
+            method="POST",
+            body=json.dumps({"action": "set_gripper", "width_mm": 150}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(json.loads(res_clamp.body.decode("utf-8"))["width_mm"], 96.0)
+
+        # 3. Allowed on hardware mock when robot_enabled=True, calls set_gripper_distance_nonblocking
+        arm_mock = unittest.mock.MagicMock()
+        driver_mock = unittest.mock.MagicMock()
+        driver_mock.get_gripper_distance_m.return_value = 0.045
+        orig_dry = self.state.dry_run
+        orig_arm = self.state.arm
+        orig_drv = self.state.grasp_driver
+        try:
+            with self.state.lock:
+                self.state.teach_mode_active = False
+                self.state.robot_enabled = True
+                self.state.dry_run = False
+                self.state.arm = arm_mock
+                self.state.grasp_driver = driver_mock
+
+            res_hw = self.fetch(
+                "/api/teach/gripper",
+                method="POST",
+                body=json.dumps({"action": "set_gripper", "width_mm": 45}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(res_hw.code, 200)
+            driver_mock.set_gripper_distance_nonblocking.assert_called_once_with(0.045, auto_idle=True)
+
+            pose_hw = json.loads(self.fetch("/api/teach/pose").body.decode("utf-8"))
+            self.assertEqual(pose_hw["gripper_width_mm"], 45.0)
+        finally:
+            with self.state.lock:
+                self.state.dry_run = orig_dry
+                self.state.arm = orig_arm
+                self.state.grasp_driver = orig_drv
+                self.state.robot_enabled = False
+                self.state.teach_mode_active = False
+
+    def test_grasp_driver_nonblocking_distance_and_auto_idle(self) -> None:
+        """GraspDriver maps 0..0.096m <-> motor angle accurately and auto-idles after arrival."""
+        import threading
+        from drivers.robot.grasp_driver import GraspDriver
+
+        drv = GraspDriver.__new__(GraspDriver)
+        drv.MAX_DISTANCE_M = 0.096
+        drv._angle_open = -5.4
+        drv._open_sign = -1.0
+        drv._close_sign = 1.0
+        drv._open_lo = -5.292
+        drv._open_hi = 0.0
+        drv._tau_max = 1.5
+        drv._kp_move = 5.0
+        drv._kd_move = 1.0
+        drv._arrive_tol = 0.12
+        drv._manual_arrive_tol = 0.035
+        drv._manual_settle_hold_s = 0.01
+        drv._state_lock = threading.Lock()
+        drv._state = GraspDriver._STATE_IDLE
+        drv._target_pos = 0.0
+        drv._auto_idle = False
+        drv._pos_arrived_at = None
+        drv._pos_idle_deadline = None
+        drv._position_reached = True
+        drv._grasp_result = None
+        drv._controller = unittest.mock.MagicMock(_running=False)
+        drv._gripper_group = unittest.mock.MagicMock()
+
+        # Simulate motor at 0.048m (-2.7 rad)
+        mock_motor = unittest.mock.MagicMock()
+        mock_motor.get_state.return_value = unittest.mock.MagicMock(pos=-2.7, vel=0.0, torq=0.0)
+        drv._gripper_motor = mock_motor
+        drv._last_gripper_state = (-2.7, 0.0, 0.0)
+
+        self.assertAlmostEqual(drv.get_gripper_distance_m(), 0.048, places=4)
+        self.assertAlmostEqual(drv.distance_to_angle(0.048), -2.7, places=4)
+        self.assertAlmostEqual(drv.distance_to_angle(0.0), 0.0, places=4)
+
+        drv.set_gripper_distance_nonblocking(0.048, auto_idle=True, settle_timeout_s=1.0)
+        self.assertEqual(drv._state, GraspDriver._STATE_POSITION)
+
+        # First tick detects arrival and starts hold timer; after hold duration transitions to IDLE
+        drv.gripper_tick(0.002)
+        self.assertTrue(drv._position_done())
+        time.sleep(0.02)
+        drv.gripper_tick(0.002)
+        self.assertEqual(drv._state, GraspDriver._STATE_IDLE)
 
     def test_direct_click_to_pick_html_and_status_api(self) -> None:
         """HTML must contain direct click-to-pick feedback layer and API status returns bbox and presence."""

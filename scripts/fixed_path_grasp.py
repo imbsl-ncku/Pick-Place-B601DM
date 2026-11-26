@@ -99,7 +99,7 @@ FIXED_GRASP_RPY: dict[str, float] = {
     "yaw": 0.0,
 }
 
-# 3. Gripper Width Configuration (in meters, max hardware stroke is 0.09m)
+# 3. Gripper Width Configuration (in meters, max hardware stroke is 0.096m)
 #    - GRIPPER_READY_OPEN_M: How wide the gripper opens at the Ready Pose (e.g. 0.045 = 4.5cm).
 #    - GRIPPER_CLOSE_OFFSET_M: Subtracted from YOLO jaw_width_m when closing (matching main.py).
 #    - GRIPPER_FIXED_CLOSE_M: Set to a float (e.g. 0.015) to close to a fixed width,
