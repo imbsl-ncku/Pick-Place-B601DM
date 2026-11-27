@@ -1938,6 +1938,62 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
         self.assertIn("saveHandEyeToDisk", body)
         self.assertIn("applyHandEyeToActive", body)
 
+        # Settings UI Gravity Compensation fields
+        self.assertIn('id="cfg-gc-payload-kg"', body)
+        self.assertIn('id="cfg-gc-vel-lock"', body)
+        for j in range(1, 7):
+            self.assertIn(f'id="cfg-gc-tau-scale-{j}"', body)
+
+    def test_gravity_comp_settings_api_and_live_hot_reload(self) -> None:
+        """GET/POST /api/config persists payload_mass_kg & tau_scale and hot-updates active GC controller."""
+        orig_cfg = self.state.cfg_path.read_text(encoding="utf-8")
+        orig_wps = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_gc = self.state.gravity_controller
+        try:
+            mock_gc = unittest.mock.MagicMock()
+            self.state.gravity_controller = mock_gc
+
+            res_get = self.fetch("/api/config")
+            self.assertEqual(res_get.code, 200)
+            cfg_data = json.loads(res_get.body.decode("utf-8"))
+            gc_sec = cfg_data.get("robot", {}).get("gravity_compensation", {})
+            self.assertAlmostEqual(gc_sec.get("payload_mass_kg"), 0.05, places=3)
+            self.assertTrue(gc_sec.get("enabled_velocity_lock"))
+            self.assertEqual(len(gc_sec.get("tau_scale", [])), 6)
+
+            res_post = self.fetch(
+                "/api/config",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({
+                    "robot": {
+                        "gravity_compensation": {
+                            "payload_mass_kg": 0.085,
+                            "enabled_velocity_lock": False,
+                            "tau_scale": [1.0, 1.0, 0.95, 0.9, 1.0, 1.0],
+                        }
+                    }
+                }),
+            )
+            self.assertEqual(res_post.code, 200)
+            mock_gc.update_tuning.assert_called_once_with(
+                payload_mass_kg=0.085,
+                tau_scale=[1.0, 1.0, 0.95, 0.9, 1.0, 1.0],
+                enabled_velocity_lock=False,
+            )
+
+            res_get2 = self.fetch("/api/config")
+            cfg_data2 = json.loads(res_get2.body.decode("utf-8"))
+            gc_sec2 = cfg_data2["robot"]["gravity_compensation"]
+            self.assertAlmostEqual(gc_sec2["payload_mass_kg"], 0.085, places=4)
+            self.assertFalse(gc_sec2["enabled_velocity_lock"])
+            self.assertEqual(gc_sec2["tau_scale"], [1.0, 1.0, 0.95, 0.9, 1.0, 1.0])
+        finally:
+            self.state.gravity_controller = orig_gc
+            self.state.cfg_path.write_text(orig_cfg, encoding="utf-8")
+            self.state.waypoints_cfg_path.write_text(orig_wps, encoding="utf-8")
+            self.state.reload_config()
+
     def test_index_html_javascript_syntax_validity(self) -> None:
         """Verify embedded JavaScript in INDEX_HTML is valid without syntax errors."""
         res = self.fetch("/")

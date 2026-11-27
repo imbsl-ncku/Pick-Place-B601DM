@@ -167,6 +167,113 @@ def resolve_dm_serial_channel(arm: Any) -> str:
     )
 
 
+_RLOCK_TYPE = type(threading.RLock())
+
+
+def _wrap_callable_with_lock(fn: Any, lock: Any) -> Any:
+    def _locked(*args: Any, **kwargs: Any) -> Any:
+        with lock:
+            return fn(*args, **kwargs)
+
+    setattr(_locked, "_rebotarm_locked", True)
+    return _locked
+
+
+def ensure_arm_bus_lock(arm: Any) -> None:
+    """Serialize all serial/CAN I/O on a RebotArm instance using a per-controller RLock.
+
+    Matches the ROS2 ``HardwareManager._patch_arm_bus_lock`` pattern so UI/telemetry
+    reads and the 500 Hz control loop never interleave raw ``/dev/ttyACM*`` frames.
+    """
+    if arm is None:
+        return
+    ctrl_map = getattr(arm, "_ctrl_map", None)
+    if isinstance(ctrl_map, dict):
+        for ctrl in ctrl_map.values():
+            if type(getattr(ctrl, "_bus_lock", None)) is not _RLOCK_TYPE:
+                try:
+                    ctrl._bus_lock = threading.RLock()
+                except Exception:
+                    continue
+            if getattr(ctrl, "_bus_lock_patched", False) is True:
+                continue
+            lock = ctrl._bus_lock
+            for attr in ("poll_feedback_once", "enable_all", "disable_all"):
+                fn = getattr(ctrl, attr, None)
+                if callable(fn) and getattr(fn, "_rebotarm_locked", False) is not True:
+                    setattr(ctrl, attr, _wrap_callable_with_lock(fn, lock))
+            ctrl._bus_lock_patched = True
+
+    if getattr(arm, "_bus_lock_patched", False) is True:
+        return
+    all_joints = getattr(arm, "_all_joints", None)
+    motor_map = getattr(arm, "_motor_map", None)
+    if isinstance(all_joints, list) and isinstance(motor_map, dict) and isinstance(ctrl_map, dict):
+        motor_attrs = (
+            "send_pos_vel",
+            "send_mit",
+            "send_vel",
+            "request_feedback",
+            "ensure_mode",
+            "write_register_f32",
+            "set_zero_position",
+            "enable",
+            "disable",
+        )
+        for jc in all_joints:
+            jname = getattr(jc, "name", None)
+            vendor = getattr(jc, "vendor", None)
+            mot = motor_map.get(jname)
+            ctrl = ctrl_map.get(vendor)
+            lock = getattr(ctrl, "_bus_lock", None) if ctrl is not None else None
+            if mot is None or type(lock) is not _RLOCK_TYPE:
+                continue
+            for attr in motor_attrs:
+                fn = getattr(mot, attr, None)
+                if callable(fn) and getattr(fn, "_rebotarm_locked", False) is not True:
+                    setattr(mot, attr, _wrap_callable_with_lock(fn, lock))
+        arm._bus_lock_patched = True
+
+
+def read_arm_state_cached(arm: Any, num_joints: int = 6) -> Optional[np.ndarray]:
+    """Read cached arm joint positions without issuing conflicting bus requests.
+
+    ``JointGroup.get_positions(request_feedback=False)`` in the SDK ignores its
+    flag and transmits CAN requests; this helper reads cached motor feedback
+    directly when the 500 Hz control loop is actively polling the bus.
+    """
+    if arm is None:
+        return None
+    arm_group = getattr(arm, "arm", None)
+    jcfgs = getattr(arm_group, "_jcfgs", None)
+    mm = getattr(arm_group, "_mm", None)
+    if isinstance(jcfgs, list) and isinstance(mm, dict) and jcfgs:
+        vals: list[float] = []
+        for jc in jcfgs[:num_joints]:
+            mot = mm.get(getattr(jc, "name", ""))
+            st = mot.get_state() if mot is not None else None
+            if st is None or not np.isfinite(st.pos):
+                return None
+            vals.append(float(st.pos))
+        if len(vals) == num_joints:
+            return np.asarray(vals, dtype=np.float64)
+
+    if hasattr(arm, "get_state"):
+        try:
+            q_raw = arm.get_state(request_feedback=False)[0]
+            q = np.asarray(q_raw[:num_joints], dtype=np.float64)
+            if q.shape == (num_joints,) and np.all(np.isfinite(q)):
+                return q
+        except TypeError:
+            q_raw = arm.get_state()[0]
+            q = np.asarray(q_raw[:num_joints], dtype=np.float64)
+            if q.shape == (num_joints,) and np.all(np.isfinite(q)):
+                return q
+        except Exception:
+            return None
+    return None
+
+
 class GraspDriver:
     MAX_DISTANCE_M = GRIPPER_MAX_DISTANCE_M
     _STATE_IDLE = "idle"
@@ -251,6 +358,7 @@ class GraspDriver:
         resolve_dm_serial_channel(self._arm)
         try:
             self._arm.connect()
+            ensure_arm_bus_lock(self._arm)
             self._gripper_motor = self._gripper_group._mm[self._gripper_name]
             if self._controller._arm_control_mode == "mit":
                 self._set_startup_mode(

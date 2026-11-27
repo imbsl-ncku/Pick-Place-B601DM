@@ -181,13 +181,25 @@ Developers must **reuse** these existing helpers rather than re-implementing mat
   *Behavior*: Probes candidate `/dev/ttyACM*` and `/dev/ttyUSB*` ports using **read-only** register reads (Register 10: Control Mode). Verifies all 7 motors reply before selecting an adapter. **Never enables motors during probing.** Releases all file descriptors cleanly.
 - `selected_arm_config(repo_root=None) -> SelectedArmConfig`:  
   *Returns*: `SelectedArmConfig(arm_type="dm", controller_mode="posvel")`.
+- `ensure_arm_bus_lock(arm) -> None`:  
+  Attaches a per-controller `threading.RLock` (`_bus_lock`) and wraps motor/controller serial I/O methods idempotently to prevent bus contention between telemetry reads and the 500 Hz control loop.
+- `read_arm_state_cached(arm, num_joints=6) -> Optional[np.ndarray]`:  
+  Reads cached motor encoder positions without issuing concurrent `request_feedback()` frames.
 - `class GraspDriver(arm, controller, gripper_config=None, repo_root=None)`:
-  - `start() -> None`: Initializes serial communication, retries mode ACKs up to 3 times, validates finite non-zero feedback, primes Cartesian setpoints, and attaches 500 Hz control loop.
+  - `start() -> None`: Initializes serial communication, attaches `ensure_arm_bus_lock`, retries mode ACKs up to 3 times, validates finite non-zero feedback, primes Cartesian setpoints, and attaches 500 Hz control loop.
   - `open_gripper(distance_m=0.096, timeout=3.0) -> None`: Drives gripper to linear opening (0.0 to 0.096 m). Automatically transitions to `_STATE_IDLE` upon arrival to eliminate motor holding dither and wrist vibration.
   - `grasp(force=None, close_torque=None, kd_close=None, timeout=5.0) -> bool`: Closes jaws with compliant velocity/torque control. Detects stall ($|v| < 0.05$ rad/s) as successful object contact (`True`), or hard stop ($v \to 0$ at mechanical limit) as empty grasp (`False`).
   - `release_gripper(timeout=4.0) -> None`: Opens jaws and relaxes motor.
   - `get_gripper_state() -> tuple[float, float, float]`: Returns `(pos_rad, vel_rad_s, torq_nm)`.
   - `get_tcp_pose() -> np.ndarray`: Computes live $4 \times 4$ SE(3) matrix of the TCP in base frame via Pinocchio FK.
+
+#### `drivers/robot/gravity_compensation.py`
+- `class SmoothGravityCompController(rebotarm, config=None, own_connection=False, post_tick_fn=None, ...)`:
+  - Shared calibrated gravity compensation controller used across `web_grasp_gui.py`, `collect_handeye_eih.py --manual`, and `waypoint_teach_playback.py` (without modifying `sdk/`).
+  - Applies in-memory B601-DM CAD link inertias (`b601_dm_cad`) plus wrist camera payload (`payload_mass_kg: 0.05`, `payload_com_m: [-0.04, 0.0, 0.04]`) and per-joint `tau_scale` so `joint4` never pitches up from URDF mass overestimates.
+  - Uses per-motor bumpless MIT entry (never `disable_all()`), smoothstep startup fade (`STARTUP`), two-threshold hysteresis velocity lock (`LOCKED <-> FOLLOW`) with filtered velocity, `dt`-scaled anti-windup integral (`ki`, `integral_limit_nm`), multi-turn unwrapping, soft joint-limit walls (`soft_limit_margin_rad`), and `NaN`/timeout fault clamping (`FAULT`).
+  - `update_tuning(payload_mass_kg=..., tau_scale=..., enabled_velocity_lock=...)`: Atomically hot-updates dynamics payload, torque scale, and velocity-lock mode while active (triggered automatically by Web GUI `POST /api/config`).
+  - `get_diagnostics()`: Exposes live state (`LOCKED` / `FOLLOW` / `STARTUP` / `FAULT`), locked flag, max joint speed, and fault counters to GUI status badges.
 
 #### `drivers/camera/base.py` & `webcam.py`
 - `class WebcamDriver(CameraDriver)`:
@@ -321,6 +333,32 @@ robot:
     roll: 0.00                 # Extrinsic roll (rad)
     pitch: 0.70                # Extrinsic pitch (rad)
     duration: 3.0              # Transition duration (seconds)
+  gravity_compensation:        # Shared Teach / Hand-Eye / Playback gravity comp profile
+    enabled_velocity_lock: true # true: auto-lock on stop (LOCKED <-> FOLLOW); false: pure float
+    dynamics_profile: b601_dm_cad # 'b601_dm_cad' (CAD masses) or 'urdf'
+    payload_mass_kg: 0.05      # Mounted wrist camera + bracket mass at end_link (kg; live UI field)
+    payload_com_m: [-0.04, 0.0, 0.04] # Payload CoM offset in end_link frame (meters)
+    tau_scale: [1.0, 2.15, 2.15, 2.00, 1.15, 1.0] # Per-joint RNEA scale [J1..J6] (live UI fields)
+    tau_limits_nm: [15.0, 15.0, 15.0, 3.5, 3.5, 3.5] # Torque output clamps (N*m)
+    hold_kp: [60.0, 60.0, 60.0, 18.0, 18.0, 18.0] # Stiff MIT startup / safe_home Kp
+    hold_kd: [4.0, 4.0, 4.0, 2.0, 2.0, 2.0]       # Stiff MIT startup / safe_home Kd
+    lock_kp: [25.0, 50.0, 50.0, 20.0, 12.0, 12.0] # LOCKED holding stiffness Kp
+    lock_kd: [3.5, 4.5, 4.5, 1.2, 1.0, 1.0]       # LOCKED holding damping Kd
+    follow_kp: [5.0, 15.0, 15.0, 8.0, 2.0, 2.0]   # FOLLOW guiding stiffness Kp
+    follow_kd: [3.0, 4.0, 4.0, 1.5, 1.2, 1.2]     # FOLLOW viscous damping Kd
+    ki: [2.0, 3.5, 4.5, 2.0, 1.0, 1.0]            # LOCKED anti-windup integral gain
+    integral_limit_nm: 1.0     # Max integral clamp per joint (N*m)
+    transition_duration_s: 0.5 # Startup smoothstep fade duration (s)
+    mode_blend_duration_s: 0.40 # LOCKED <-> FOLLOW cross-fade duration (s)
+    vel_filter_tau_s: 0.03     # Low-pass filter time constant for velocity feedback (s)
+    linear_release_thresh_mps: 0.05   # EE linear speed threshold to unlock (m/s)
+    angular_release_thresh_rps: 0.08  # EE angular speed threshold to unlock (rad/s)
+    joint_release_thresh_rps: 0.30    # Joint speed threshold to unlock (rad/s)
+    linear_lock_thresh_mps: 0.015     # EE linear speed below which arm settles to LOCKED (m/s)
+    angular_lock_thresh_rps: 0.05     # EE angular speed below which arm settles to LOCKED (rad/s)
+    joint_lock_thresh_rps: 0.12       # Joint speed below which arm settles to LOCKED (rad/s)
+    lock_settle_duration_s: 0.25      # Dwell below lock thresholds before locking (s)
+    soft_limit_margin_rad: 0.05       # Soft spring boundary inside URDF joint limits (rad)
 
 yolo:
   model_name: best_with_green_rack.pt # File inside models/
@@ -430,10 +468,10 @@ The Web GUI adheres strictly to the **Apple macOS Human Interface Guidelines (HI
 - **The 6 Operational Tabs**:
   1. `Visual Grasping` (`#tab-station`): Live camera feed with numbered Falcon tube badges (sorted strictly left-to-right), custom sequential pick queue, hardware LED torque indicator, and motion control triggers.
   2. `Waypoints Editor` (`#tab-waypoints`): Interactive list of approach and retreat waypoints from `waypoints.yaml`. Supports HTML5 drag-and-drop reordering with visual grip handles (`:::`), click-to-enlarge inline Quick Modify cards, and real-time auto-saving to disk.
-  3. `Teach & Record` (`#tab-teach`): Compliant zero-torque gravity compensation mode with live 6-axis FK HUD, slide mode selector (`XYZ RPY` vs `Joint Angles`), snapshot staging board, and 1-click export to approach, retreat, or ready pose.
+  3. `Teach & Record` (`#tab-teach`): Calibrated `SmoothGravityCompController` gravity compensation with hysteresis velocity lock (`LOCKED` / `GUIDING` / `FAULT` badge telemetry), live 6-axis FK HUD, J7 gripper slider (`0-96 mm`), slide mode selector (`XYZ RPY` vs `Joint Angles`), snapshot staging board, and 1-click export to approach, retreat, or ready pose.
   4. `Camera Calibration` (`#tab-camera-calib`): Live checkerboard detection feed (6x9 inner corners) with subpixel refinement, SPACE sample capture, OpenCV intrinsics solver ($K, D$, RMS), and two-step save/apply to `config/default.yaml`.
   5. `Hand-Eye Calibration` (`#tab-handeye-calib`): Eye-in-hand calibration solver supporting Automated Preset Sweep (50-pose Cartesian trajectory with interactive pause/resume step controller) and Manual Hand-Guiding (gravity compensation). Solves $T_{\text{cam}\to\text{gripper}}$ (TSAI, PARK, HORAUD, etc.) and hot-reloads live runtime.
-  6. `Robot & Camera Config` (`#tab-config`): Live editor for camera parameters, optical intrinsics, grasp plane offsets, ready pose, and gripper stroke. Automatically synchronizes changes to `default.yaml` on disk.
+  6. `Robot & Camera Config` (`#tab-config`): Live editor for camera parameters, optical intrinsics, grasp plane offsets, ready pose, gripper stroke, and **Gravity Compensation** tuning (`payload_mass_kg`, `enabled_velocity_lock`, `tau_scale` J1–J6). Automatically persists changes to `default.yaml` and hot-reloads active gravity compensation tuning via `/api/config`.
 
 ### 6.3 Interactive Spotlight Product Tour
 Triggered by the `[ ? Guide ]` button in the header bar.

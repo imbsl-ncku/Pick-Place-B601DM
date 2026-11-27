@@ -108,15 +108,15 @@ The dashboard has 6 dedicated tabs at the top:
      - **Manual Hand-Guiding**: Uses compliant zero-torque gravity compensation so operators can guide the arm to custom viewpoints.
    - Solves transformation matrix \(T_{\text{cam}\to\text{gripper}}\) using standard algorithms (TSAI, PARK, HORAUD, ANDREFF, DANIILIDIS) with instant hot-reload into the perception pipeline.
 6. **Robot & Camera Config**:
-   - Configure camera focus, table height, pre-grasp clearances, **grasp Z offset/depth** (e.g. `-0.020m` to plunge deeper onto the tube body without shifting horizontal X/Y), ready pose coordinates, and **gripper width parameters** (Ready Open Width `0.055m`, Fixed Close Width `0.030m`, and Close Offset Margin `0.010m`).
-   - Includes an instant **"Test Gripper Width Now"** tool to verify jaw motion on hardware.
+   - Configure camera focus, table height, pre-grasp clearances, **grasp Z offset/depth** (e.g. `-0.010m` to plunge deeper onto the tube body without shifting horizontal X/Y), ready pose coordinates, **gripper width parameters** (Ready Open Width `0.055m`, Fixed Close Width `0.030m`, and Close Offset Margin `0.010m`), and **Gravity Compensation tuning** (wrist payload mass, Velocity Lock mode, and per-joint `tau_scale J1–J6`).
+   - Includes an instant **"Test Gripper Width Now"** tool to verify jaw motion on hardware, and live hot-reload for gravity compensation changes during Teach Mode.
    - Saves directly to `config/default.yaml` and synchronizes automatically on disk.
 
 ---
 
 ## 6. 🦾 Teach & Record: Hand-Guided Teaching & Reverse IK
 
-In addition to typing numbers into configuration files, you can teach the robot new waypoints by physically moving the arm by hand using the **Teach & Record** tab (Tab 5).
+In addition to typing numbers into configuration files, you can teach the robot new waypoints by physically moving the arm by hand using the **Teach & Record** tab (Tab 3).
 
 ### Side-by-Side Layout
 
@@ -129,17 +129,23 @@ The Teach tab is organized into two adjacent boards:
 |  - Start / Stop Teach Mode (Gravity Comp)        |  - Review captured poses before saving          |
 |  - Slide Mode Selector (XYZ RPY vs Joint Angles) |  - [XYZ RPY] or [JOINTS] format badge           |
 |  - Live Reactive Telemetry HUD                   |  - Individual [Discard] button per item         |
-|  - Duration & Gripper Snapshot Inputs            |  - Export to Approach / Retreat / Ready Pose    |
-|  - [Record Current Pose] Button                  |  - [Discard All]                                |
+|  - J7 Gripper Manual Control (0 - 96 mm slider)  |  - Export to Approach / Retreat / Ready Pose    |
+|  - Duration & Gripper Snapshot + [Record]        |  - [Discard All]                                |
 +--------------------------------------------------+-------------------------------------------------+
 ```
+
+### How Velocity Lock Works While Hand-Guiding
+By default (`enabled_velocity_lock: true`), Teach Mode uses **Hysteresis Velocity Lock** so the arm feels effortless to position yet rock-solid when released:
+1. **Smooth Startup (`STARTUP`)**: Over the first `0.5s`, the arm blends smoothly from holding torque into gravity compensation without dropping or jerking.
+2. **Locked Hold (`LOCKED`)**: When you stop moving the arm for ~`0.25s`, the badge indicates `LOCKED`—the arm holds its exact pose firmly against small residual gravity or cable torque so you can inspect coordinates or press **Record Current Pose** hands-free.
+3. **Compliant Guiding (`GUIDING`)**: Gently push the wrist/arm above the release speed threshold—the arm smoothly softens into `GUIDING` so you can glide it to the next pose, then re-locks automatically when you let go.
 
 ### Step-by-Step Teaching Walkthrough
 
 1. **Activate Teach Mode**:
    - Click the amber **"Start Teach Mode (Gravity Compensation)"** button.
-   - The robot enters compliant MIT floating mode with Pinocchio gravity feedforward (\(\tau_g = g(q)\)).
-   - The status badge turns green (`TEACH MODE ACTIVE (FLOATING)`). The arm is now weightless and will hold any position you guide it to without sagging or dropping.
+   - The robot enters calibrated MIT gravity-compensation mode using B601-DM CAD masses plus the configured wrist payload (`payload_mass_kg`).
+   - The status badge turns green (`TEACH MODE ACTIVE (LOCKED)` / `GUIDING`). If you switch off Velocity Lock in Settings, it operates in pure compliant float (`FLOATING`).
 
 2. **Choose Your Desired Recording Format**:
    - Use the **Slide Mode Selector** to toggle between:
@@ -204,9 +210,9 @@ The tab supports two operational collection modes:
   - The live progress bar displays `Pose X / 50` alongside the number of stationary ArUco samples recorded.
 
 #### Mode B: Manual Hand-Guiding (Gravity Comp)
-- Uses compliant zero-torque gravity compensation for operator hand-guiding:
-  1. Click **"Start Gravity Compensation"** to float the arm weightlessly.
-  2. Hand-guide the gripper to diverse viewpoints over the AprilTag target.
+- Uses the shared calibrated gravity compensation controller (`robot.gravity_compensation` in `config/default.yaml`):
+  1. Click **"Start Gravity Compensation"** to enter smooth MIT gravity compensation.
+  2. Hand-guide the gripper to diverse viewpoints over the AprilTag target—with **Velocity Lock** enabled, releasing the arm holds it steady in place (`LOCKED`) so samples aren't blurred!
   3. Press **SPACE** or click **"Capture Pose (SPACE)"** to capture synchronized pose pairs \((T_{\text{gripper}\to\text{base}}, T_{\text{marker}\to\text{cam}})\).
   4. Collect 15+ diverse orientation samples.
   5. Click **"Stop Gravity Compensation"** to smoothly safe-home the arm.
@@ -220,7 +226,55 @@ The tab supports two operational collection modes:
 
 ---
 
-## 8. 🚨 Troubleshooting & Safety FAQ
+## 8. Tuning Gravity Compensation (Easy Operator Guide)
+
+The same calibrated gravity compensation settings drive **Teach & Record**, **Hand-Eye Manual Mode**, and CLI scripts (`collect_handeye_eih.py --manual`, `waypoint_teach_playback.py`). Most day-to-day adjustments can be done straight from the Web UI without editing any files.
+
+### 8.1 Quick Tuning in the Web UI (No YAML Editing Needed)
+
+Go to **Settings -> Robot & Camera Config** and scroll to the **GRAVITY COMPENSATION (TEACH & HAND-EYE)** card:
+
+| Setting | What it does (in plain English) | When to adjust it |
+|---|---|---|
+| **Wrist Camera + Mount Payload (kg)** | Tells the gravity model how much extra weight is bolted onto the wrist (`end_link`), shown live in grams (`0.050 kg = 50 g`). | Adjust whenever you weigh or swap the camera, lens hood, or 3D-printed mount. |
+| **Holding Mode (Velocity Lock)** | **Enabled (Recommended)**: Smoothly locks the arm in place (`LOCKED`) ~0.25s after you let go, and softens (`GUIDING`) as soon as you push it.<br>**Pure Compliant Float**: Keeps the arm weightless with no position hold when released. | Keep **Enabled** for normal waypoint teaching & hand-eye capture. Switch to **Pure Compliant Float** only when testing raw feedforward balance. |
+| **Per-Joint Torque Scale (`tau_scale J1–J6`)** | Multiplies the calculated gravity torque for each motor (`1.00` = unscaled CAD model). Useful for compensating cable tension, mount asymmetry, or minor motor differences. | Increase slightly if a joint droops/sags; decrease slightly if a joint pushes upward on its own (especially `J4` pitch or `J2`/`J3` shoulder/elbow). |
+
+> **Live Hot-Reload:** Clicking **Save Configuration to default.yaml** saves your values to disk **and updates the active gravity controller live** even while Teach Mode is already running—no server restart required.
+
+### 8.2 Quick Symptom -> Fix Troubleshooting Table
+
+| What you feel / observe | Likely cause | What to change |
+|---|---|---|
+| **Wrist (`J4`) slowly lifts/pitches upward by itself** | Too much lifting torque on wrist | Lower **J4 (`tau_scale`)** in small steps (e.g. `2.00` -> `1.70`) or check `payload_mass_kg`. |
+| **Wrist (`J4`) sags/droops downward** | Added camera/cable weight exceeds setting | Increase **Wrist Camera + Mount Payload (kg)** (e.g. `+0.01` to `+0.03` kg) or increase **J4 `tau_scale`**. |
+| **Shoulder (`J2`) or Elbow (`J3`) feels heavy or drops** | Under-compensated upper arm/forearm load | Increase **J2** / **J3** `tau_scale` by `+0.05` to `+0.10`. |
+| **Arm drifts slightly right after you let go** | Velocity Lock waiting too long or hold stiffness too soft | Ensure **Holding Mode** is `Velocity Lock Enabled`, or raise `lock_kp` / `ki` or lower `lock_settle_duration_s` in `config/default.yaml`. |
+| **Takes too much force to start moving from `LOCKED`** | Release speed thresholds or `lock_kp` are high | In `config/default.yaml`, lower `linear_release_thresh_mps` / `joint_release_thresh_rps` or lower `follow_kp` / `follow_kd`. |
+| **Feels "bumpy" switching between `LOCKED` and `GUIDING`** | Transition blend is too fast | Increase `mode_blend_duration_s` slightly in `config/default.yaml` (e.g. `0.25`–`0.40s`). |
+
+### 8.3 Advanced Parameters (`config/default.yaml` -> `robot.gravity_compensation`)
+
+If you want to fine-tune responsiveness, damping, or thresholds beyond the 3 Web UI controls, edit `robot.gravity_compensation` in `config/default.yaml` (every field has inline comments):
+
+- **Model & Payload**:
+  - `dynamics_profile`: Keep `"b601_dm_cad"` (uses verified CAD link masses instead of heavy placeholder URDF wrist masses).
+  - `payload_com_m`: `[x, y, z]` center of mass of the camera + bracket in the `end_link` frame (meters). Adjust if the camera sits further forward/back/up on the wrist.
+  - `tau_limits_nm`: Safety torque clamps `[J1..J6]` in N*m so a joint can never exert excessive force during hand-guiding.
+- **Velocity Lock Stiffness & Integral (`LOCKED` / `GUIDING` / Startup)**:
+  - `lock_kp` / `lock_kd`: Spring stiffness & damping while stationary in `LOCKED` state. Higher `lock_kp` holds tighter against drift.
+  - `follow_kp` / `follow_kd`: Light spring & viscous damping while pushing by hand (`GUIDING`). Lower values make the arm feel lighter and freer; higher `follow_kd` adds smooth viscous drag.
+  - `ki` & `integral_limit_nm`: Anti-windup integral gain active while `LOCKED` so any tiny residual sag is gradually trimmed to zero.
+  - `hold_kp` / `hold_kd`: High gains used only during `safe_home()` trajectories and initial MIT capture.
+- **Switching & Safety Timing**:
+  - `linear_release_thresh_mps`, `angular_release_thresh_rps`, `joint_release_thresh_rps`: How fast you have to nudge the arm to unlock from `LOCKED` -> `GUIDING`.
+  - `linear_lock_thresh_mps`, `angular_lock_thresh_rps`, `joint_lock_thresh_rps`, `lock_settle_duration_s`: How slow/steady the arm must be (and for how long) before automatically locking again (`GUIDING` -> `LOCKED`).
+  - `transition_duration_s` / `mode_blend_duration_s`: Smoothstep startup ramp and `LOCKED <-> GUIDING` cross-fade durations (seconds).
+  - `soft_limit_margin_rad`: Distance inside the URDF joint limits (rad) where a gentle spring wall pushes back so you don't hit mechanical hard stops by hand.
+
+---
+
+## 9. 🚨 Troubleshooting & Safety FAQ
 
 ### Q: Why didn't the robot move when I started the server?
 **A:** This is an intentional safety feature! On startup, the system powers on holding torque so the arm does not sag, but it **never moves automatically**. You must click **"Ready Pose"** when you are ready.

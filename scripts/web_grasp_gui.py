@@ -50,9 +50,12 @@ if PROJECT_ROOT_STR not in sys.path:
     sys.path.insert(0, PROJECT_ROOT_STR)
 
 from drivers.camera import make_camera
-from drivers.robot.grasp_driver import (
+from drivers.robot import (
     GraspDriver,
+    SmoothGravityCompController,
+    ensure_arm_bus_lock,
     ensure_rebot_sdk_in_syspath,
+    read_arm_state_cached,
     selected_arm_config,
 )
 
@@ -61,7 +64,6 @@ ensure_rebot_sdk_in_syspath()
 try:
     from reBotArm_control_py.actuator import RebotArm
     from reBotArm_control_py.controllers import RebotArmEndPose
-    from reBotArm_control_py.controllers.gravity_compensation import GravityCompensation
     from reBotArm_control_py.kinematics import (
         joint_to_pose,
         load_robot_model,
@@ -74,7 +76,6 @@ try:
 except ImportError:
     RebotArm = None  # type: ignore
     RebotArmEndPose = None  # type: ignore
-    GravityCompensation = None  # type: ignore
     joint_to_pose = None  # type: ignore
     load_robot_model = None  # type: ignore
     compute_fk = None  # type: ignore
@@ -435,11 +436,14 @@ def _get_live_arm_pose(state: Any) -> dict[str, Any]:
             q = np.zeros(6, dtype=np.float64)
     else:
         try:
-            if hasattr(arm, "arm") and hasattr(arm.arm, "get_positions"):
-                q_raw = arm.arm.get_positions(request_feedback=False)
-                q = np.asarray(q_raw[:6], dtype=np.float64)
+            q_cached = read_arm_state_cached(arm, 6)
+            if q_cached is not None:
+                q = q_cached
             elif grasp_driver is not None and hasattr(grasp_driver, "_arm"):
                 q_raw = grasp_driver._arm.get_state(request_feedback=False)[0]
+                q = np.asarray(q_raw[:6], dtype=np.float64)
+            elif hasattr(arm, "arm") and hasattr(arm.arm, "get_positions"):
+                q_raw = arm.arm.get_positions(request_feedback=False)
                 q = np.asarray(q_raw[:6], dtype=np.float64)
             else:
                 q = np.zeros(6, dtype=np.float64)
@@ -467,8 +471,16 @@ def _get_live_arm_pose(state: Any) -> dict[str, Any]:
         except Exception:
             pass
 
+    gc_ctrl = getattr(state, "gravity_controller", None)
+    gc_diag = (
+        gc_ctrl.get_diagnostics()
+        if gc_ctrl is not None and hasattr(gc_ctrl, "get_diagnostics")
+        else None
+    )
+
     return {
         "active": getattr(state, "teach_mode_active", False),
+        "gc_diagnostics": gc_diag,
         "joints": [round(float(v), 4) for v in q],
         "joints_deg": [round(float(np.degrees(v)), 2) for v in q],
         "cartesian": {
@@ -2327,8 +2339,9 @@ class RobotWorker(threading.Thread):
             arm = self.state.arm
             ctrl = self.state.controller
             driver = self.state.grasp_driver
+            gc_cfg = copy.deepcopy(self.state.cfg.get("robot", {}).get("gravity_compensation", {}))
 
-        self.state.log("[TEACH] Activating Gravity Compensation / Teach Mode...")
+        self.state.log("[TEACH] Activating Calibrated Gravity Compensation / Teach Mode...")
         if not dry and arm is not None:
             try:
                 # 1. Stop any running station control loop before entering gravity compensation
@@ -2341,48 +2354,24 @@ class RobotWorker(threading.Thread):
                 if ctrl is not None:
                     ctrl._running = False
 
-                # 2. Ensure gripper enters MIT mode, then start GravityCompensation on J1-J6
-                #    while multiplexing GraspDriver.gripper_tick(dt) on the same 500 Hz loop.
-                if getattr(arm, "has_gripper", False) and hasattr(arm, "gripper"):
-                    arm.gripper.mode_mit()
+                ensure_arm_bus_lock(arm)
 
-                if GravityCompensation is not None:
-                    class _TeachArmNoGripperProxy:
-                        """Presents arm with has_gripper=False so SDK GC yields J7 to GraspDriver."""
+                # 2. Multiplex GraspDriver.gripper_tick(dt) on the same 500 Hz loop as SmoothGravityCompController
+                def _teach_gripper_post_tick(_r: Any, dt: float) -> None:
+                    if driver is not None and hasattr(driver, "gripper_tick"):
+                        driver.gripper_tick(dt)
 
-                        def __init__(self, real_arm: Any, real_driver: Optional[Any]) -> None:
-                            object.__setattr__(self, "_arm", real_arm)
-                            object.__setattr__(self, "_driver", real_driver)
-
-                        @property
-                        def has_gripper(self) -> bool:
-                            return False
-
-                        def start_control_loop(self, gc_loop_cb: Any, rate: Optional[float] = None) -> None:
-                            real_arm = object.__getattribute__(self, "_arm")
-                            real_driver = object.__getattribute__(self, "_driver")
-
-                            def _combined_teach_loop(_r: Any, dt: float) -> None:
-                                gc_loop_cb(self, dt)
-                                if real_driver is not None and hasattr(real_driver, "gripper_tick"):
-                                    real_driver.gripper_tick(dt)
-
-                            real_arm.start_control_loop(_combined_teach_loop, rate=rate)
-
-                        def __getattr__(self, name: str) -> Any:
-                            return getattr(object.__getattribute__(self, "_arm"), name)
-
-                    arm_proxy = _TeachArmNoGripperProxy(arm, driver)
-                    gc = GravityCompensation(arm_proxy)
-                    gc.start()
-                    if driver is not None and hasattr(driver, "_prime_gripper_state"):
-                        driver._prime_gripper_state()
-                    with self.state.lock:
-                        self.state.gravity_controller = gc
-                else:
-                    self.state.log_warning("[TEACH] GravityCompensation module not found. Falling back to compliant MIT mode.")
-                    arm.arm.mode_mit(kp=2.0, kd=1.0)
-                    arm.arm.enable()
+                gc = SmoothGravityCompController(
+                    arm,
+                    config=gc_cfg,
+                    own_connection=False,
+                    post_tick_fn=_teach_gripper_post_tick,
+                )
+                gc.start()
+                if driver is not None and hasattr(driver, "_prime_gripper_state"):
+                    driver._prime_gripper_state()
+                with self.state.lock:
+                    self.state.gravity_controller = gc
             except Exception as e:
                 self.state.log_error(f"[TEACH] Failed to activate gravity compensation: {e}", exc=e, source="TeachMode")
                 return
@@ -2991,6 +2980,10 @@ class ConfigApiHandler(tornado.web.RequestHandler):
             grp["ready_open_m"] = state.gripper_ready_open_m
             grp["close_offset_m"] = state.gripper_close_offset_m
             grp["fixed_close_m"] = state.gripper_fixed_close_m
+            gc = rob.setdefault("gravity_compensation", {})
+            gc.setdefault("enabled_velocity_lock", True)
+            gc.setdefault("payload_mass_kg", 0.05)
+            gc.setdefault("tau_scale", [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
         self.set_header("Content-Type", "application/json")
         self.write(json.dumps(content))
 
@@ -3034,6 +3027,25 @@ class ConfigApiHandler(tornado.web.RequestHandler):
                         if "fixed_close_m" in grp_up:
                             val = grp_up["fixed_close_m"]
                             state.gripper_fixed_close_m = float(val) if val is not None and str(val).strip() != "" else None
+                    if "gravity_compensation" in updates["robot"] and isinstance(updates["robot"]["gravity_compensation"], dict):
+                        gc_up = updates["robot"]["gravity_compensation"]
+                        gc_sec = rob.setdefault("gravity_compensation", {})
+                        if "payload_mass_kg" in gc_up and gc_up["payload_mass_kg"] is not None:
+                            gc_sec["payload_mass_kg"] = round(float(np.clip(float(gc_up["payload_mass_kg"]), 0.0, 2.0)), 4)
+                        if "enabled_velocity_lock" in gc_up and gc_up["enabled_velocity_lock"] is not None:
+                            gc_sec["enabled_velocity_lock"] = bool(gc_up["enabled_velocity_lock"])
+                        if "tau_scale" in gc_up and isinstance(gc_up["tau_scale"], list) and len(gc_up["tau_scale"]) >= 6:
+                            gc_sec["tau_scale"] = [
+                                round(float(np.clip(float(v), 0.0, 2.5)), 3)
+                                for v in gc_up["tau_scale"][:6]
+                            ]
+                        gc_ctrl = getattr(state, "gravity_controller", None)
+                        if gc_ctrl is not None and hasattr(gc_ctrl, "update_tuning"):
+                            gc_ctrl.update_tuning(
+                                payload_mass_kg=gc_sec.get("payload_mass_kg"),
+                                tau_scale=gc_sec.get("tau_scale"),
+                                enabled_velocity_lock=gc_sec.get("enabled_velocity_lock"),
+                            )
 
                 # Write to disk
                 with open(state.cfg_path, "w", encoding="utf-8") as f:
@@ -5867,7 +5879,7 @@ INDEX_HTML = """<!DOCTYPE html>
               </button>
             </div>
             <div style="background: rgba(255, 159, 10, 0.06); border: 1px solid rgba(255, 159, 10, 0.18); border-left: 3px solid var(--warning); padding: 9px 12px; font-size: 0.78rem; color: #fde68a; border-radius: var(--radius-sm); line-height: 1.45;">
-              <strong>Manual Hand Guidance</strong>: When Teach Mode is active, the motors enter compliant floating mode with gravity feedforward (tau = g(q)). Move the arm smoothly by hand to your target pose. Stopping Teach Mode automatically executes Safe Home.
+              <strong>Manual Hand Guidance</strong>: When Teach Mode is active, motors enter calibrated gravity compensation. With <strong>Velocity Lock</strong> enabled (default), stopping briefly auto-locks the pose (<code>LOCKED</code>); push gently to glide (<code>GUIDING</code>). Tune wrist payload or <code>tau_scale</code> live under <strong>Settings &rarr; Robot &amp; Camera Config</strong>. Stopping Teach Mode automatically executes Safe Home.
             </div>
           </div>
 
@@ -6240,6 +6252,39 @@ INDEX_HTML = """<!DOCTYPE html>
             <button class="btn-main" style="width: 100%; margin-top: 6px; font-size: 0.82rem; padding: 8px 12px; border: 1px solid rgba(56, 189, 248, 0.3); color: var(--cyan); background: var(--surface-inset);" onclick="testGripperWidth()">
               Test Gripper Width Now
             </button>
+          </div>
+
+          <!-- Gravity Compensation Tuning -->
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">GRAVITY COMPENSATION (TEACH &amp; HAND-EYE)</div>
+            <div class="form-group">
+              <label>Wrist Camera + Mount Payload (kg)</label>
+              <input type="number" step="0.001" min="0.0" max="2.0" id="cfg-gc-payload-kg" placeholder="0.050" oninput="updatePayloadGramNote()">
+              <div id="cfg-gc-payload-grams" style="font-size: 0.72rem; color: var(--text-faint); margin-top: 3px;">
+                0.050 kg = 50 g added at end_link (updates live if Teach Mode is active).
+              </div>
+            </div>
+            <div class="form-group">
+              <label>Holding Mode (Velocity Lock)</label>
+              <select id="cfg-gc-vel-lock">
+                <option value="true">Velocity Lock Enabled (Hysteresis Hold + Light Follow)</option>
+                <option value="false">Pure Compliant Float (No Position Lock)</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin-bottom: 0;">
+              <label>Per-Joint Torque Scale (tau_scale J1&ndash;J6)</label>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 4px;">
+                <div><span style="font-size: 0.68rem; color: var(--text-faint);">J1</span><input type="number" step="0.01" min="0.0" max="2.5" id="cfg-gc-tau-scale-1" placeholder="1.00"></div>
+                <div><span style="font-size: 0.68rem; color: var(--text-faint);">J2</span><input type="number" step="0.01" min="0.0" max="2.5" id="cfg-gc-tau-scale-2" placeholder="1.00"></div>
+                <div><span style="font-size: 0.68rem; color: var(--text-faint);">J3</span><input type="number" step="0.01" min="0.0" max="2.5" id="cfg-gc-tau-scale-3" placeholder="1.00"></div>
+                <div><span style="font-size: 0.68rem; color: var(--text-faint);">J4 (Pitch)</span><input type="number" step="0.01" min="0.0" max="2.5" id="cfg-gc-tau-scale-4" placeholder="1.00"></div>
+                <div><span style="font-size: 0.68rem; color: var(--text-faint);">J5</span><input type="number" step="0.01" min="0.0" max="2.5" id="cfg-gc-tau-scale-5" placeholder="1.00"></div>
+                <div><span style="font-size: 0.68rem; color: var(--text-faint);">J6</span><input type="number" step="0.01" min="0.0" max="2.5" id="cfg-gc-tau-scale-6" placeholder="1.00"></div>
+              </div>
+              <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 4px;">
+                Fine multiplier per joint (1.00 = CAD calibrated torque). Reduce J4 if wrist tends to lift; increase if it droops.
+              </div>
+            </div>
           </div>
         </div>
 
@@ -6821,6 +6866,11 @@ INDEX_HTML = """<!DOCTYPE html>
           desc: 'Set ready opening width, fixed close targets, and test clamping width.'
         },
         {
+          target: '#cfg-gc-payload-kg',
+          title: 'Gravity Compensation Tuning',
+          desc: 'Configure mounted wrist camera payload (kg / g), Velocity Lock mode (auto-hold when stopped vs pure float), and per-joint torque scale (J1-J6). Saving hot-reloads active Teach Mode immediately.'
+        },
+        {
           target: '.btn-save-cfg',
           title: 'Save Configuration',
           desc: 'Writes all updated parameters directly into default.yaml and syncs robot state.'
@@ -6829,8 +6879,8 @@ INDEX_HTML = """<!DOCTYPE html>
       teach: [
         {
           target: '#btn-teach-toggle',
-          title: 'Gravity Compensation',
-          desc: 'Activates compliant zero-torque floating mode. Hand-guide the arm smoothly to desired target poses.'
+          title: 'Gravity Compensation & Velocity Lock',
+          desc: 'Activates calibrated gravity compensation. With Velocity Lock enabled (default), stopping briefly locks the arm in place (LOCKED) and pushing gently switches to GUIDING. Fine-tune payload or tau_scale in Settings.'
         },
         {
           target: '#btn-mode-cartesian',
@@ -8805,6 +8855,16 @@ INDEX_HTML = """<!DOCTYPE html>
         document.getElementById('cfg-gripper-fixed-close').value = grp.fixed_close_m ?? 0.030;
         document.getElementById('cfg-gripper-close-offset').value = grp.close_offset_m ?? 0.010;
 
+        const gc = (cfg.robot || {}).gravity_compensation || {};
+        document.getElementById('cfg-gc-payload-kg').value = gc.payload_mass_kg ?? 0.05;
+        updatePayloadGramNote();
+        document.getElementById('cfg-gc-vel-lock').value = gc.enabled_velocity_lock === false ? 'false' : 'true';
+        const tauScale = Array.isArray(gc.tau_scale) && gc.tau_scale.length >= 6 ? gc.tau_scale : [1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        for (let i = 0; i < 6; i++) {
+          const el = document.getElementById(`cfg-gc-tau-scale-${i + 1}`);
+          if (el) el.value = tauScale[i] ?? 1.0;
+        }
+
         const statusEl = document.getElementById('cfg-sync-status');
         if (statusEl) {
           statusEl.innerText = "Synced with default.yaml";
@@ -8812,6 +8872,18 @@ INDEX_HTML = """<!DOCTYPE html>
         }
       } catch (err) {
         console.error("Failed to load config", err);
+      }
+    }
+
+    function updatePayloadGramNote() {
+      const el = document.getElementById('cfg-gc-payload-kg');
+      const note = document.getElementById('cfg-gc-payload-grams');
+      if (!el || !note) return;
+      const kg = parseFloat(el.value);
+      if (isNaN(kg)) {
+        note.innerText = "Enter wrist camera + mount mass in kg (default 0.050 kg = 50 g).";
+      } else {
+        note.innerText = `${kg.toFixed(3)} kg = ${Math.round(kg * 1000)} g added at end_link (updates live if Teach Mode is active).`;
       }
     }
 
@@ -8851,6 +8923,11 @@ INDEX_HTML = """<!DOCTYPE html>
             ready_open_m: parseNum('cfg-gripper-ready-open', 0.055),
             fixed_close_m: document.getElementById('cfg-gripper-fixed-close').value.trim() !== "" ? parseNum('cfg-gripper-fixed-close', null) : null,
             close_offset_m: parseNum('cfg-gripper-close-offset', 0.010),
+          },
+          gravity_compensation: {
+            payload_mass_kg: parseNum('cfg-gc-payload-kg', 0.05),
+            enabled_velocity_lock: document.getElementById('cfg-gc-vel-lock')?.value !== 'false',
+            tau_scale: [1, 2, 3, 4, 5, 6].map(i => parseNum(`cfg-gc-tau-scale-${i}`, 1.0)),
           }
         }
       };
@@ -9102,10 +9179,28 @@ INDEX_HTML = """<!DOCTYPE html>
         const toggleBtn = document.getElementById('btn-teach-toggle');
         if (badge) {
           if (teachModeActive) {
-            badge.innerText = 'TEACH MODE ACTIVE (FLOATING)';
-            badge.style.background = 'rgba(16, 185, 129, 0.2)';
-            badge.style.color = '#34d399';
-            badge.style.borderColor = '#10b981';
+            const gcState = data.gc_diagnostics ? data.gc_diagnostics.state : null;
+            if (gcState === 'FAULT') {
+              badge.innerText = 'TEACH MODE FAULT (SAFE HOLD)';
+              badge.style.background = 'rgba(239, 68, 68, 0.2)';
+              badge.style.color = '#f87171';
+              badge.style.borderColor = '#ef4444';
+            } else if (gcState === 'FOLLOW') {
+              badge.innerText = 'TEACH MODE ACTIVE (GUIDING)';
+              badge.style.background = 'rgba(56, 189, 248, 0.2)';
+              badge.style.color = '#38bdf8';
+              badge.style.borderColor = '#38bdf8';
+            } else if (gcState === 'LOCKED') {
+              badge.innerText = 'TEACH MODE ACTIVE (LOCKED)';
+              badge.style.background = 'rgba(16, 185, 129, 0.2)';
+              badge.style.color = '#34d399';
+              badge.style.borderColor = '#10b981';
+            } else {
+              badge.innerText = 'TEACH MODE ACTIVE (FLOATING)';
+              badge.style.background = 'rgba(16, 185, 129, 0.2)';
+              badge.style.color = '#34d399';
+              badge.style.borderColor = '#10b981';
+            }
           } else {
             badge.innerText = 'TEACH MODE INACTIVE';
             badge.style.background = 'rgba(148, 163, 184, 0.15)';

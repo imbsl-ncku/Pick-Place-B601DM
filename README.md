@@ -383,7 +383,7 @@ If you want to manually move the arm for collection, use:
 python scripts/collect_handeye_eih.py --manual
 ```
 
-In manual mode, the arm enters gravity-compensation mode. Push the end effector to a suitable viewing angle and press `Enter` to capture, press `c` or `q` to finish and compute.
+In manual mode, the arm enters calibrated gravity-compensation mode using the shared `robot.gravity_compensation` profile in [`config/default.yaml`](config/default.yaml) (CAD link masses, wrist camera payload, and hysteresis velocity lock so the arm holds still while you capture each pose). Push the end effector to a suitable viewing angle and press `Enter` to capture, or press `c` or `q` to finish and compute. For easy tuning instructions (adjusting wrist payload mass, Velocity Lock, or joint torque scales), see [`docs/WEB_GUI_USER_GUIDE.md`](docs/WEB_GUI_USER_GUIDE.md).
 
 :::tip
 If you find that the robotic arm's grasping accuracy cannot meet your requirements after calibration, you can set the `X` (front-back), `Y` (left-right), `Z` (up-down) parameters in `config/default.yaml` under `calibration.hand_eye_compensation_m` to provide positional compensation.
