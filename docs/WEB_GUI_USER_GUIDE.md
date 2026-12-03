@@ -165,10 +165,17 @@ By default (`enabled_velocity_lock: true`), Teach Mode uses **Hysteresis Velocit
    - If you want to start over, click **"Discard All"**.
 
 5. **Export Kept Poses into the Robot Workflow**:
-   - Click **"Add to Approach Waypoints"** to insert the points before grasping.
-   - Click **"Add to Retreat Waypoints"** to insert the points after grasping.
+   - Click **"Add to Fixed Motion (Joint Angles)"** to send exact motor encoder angles directly into the **Fixed Motion** sequence (recommended for high-precision fixed tasks like 96-well plate pick & place).
+   - Click **"Add to Approach Waypoints"** to insert the points before visual grasping.
+   - Click **"Add to Retreat Waypoints"** to insert the points after visual grasping.
    - Click **"Set as Ready Pose"** to update the default scanning height in `config/default.yaml`.
-   - The execution engine natively executes both Cartesian and Joint waypoints via verified sub-micron Forward Kinematics.
+
+### Tweaking Joint-Space Fixed Motion Waypoints (96-Well Plate Workflow)
+Fixed Motion executes `fixed_sequence` strictly in **Joint Space (`POS_VEL`)**—bypassing runtime IK so top-down poses around `pitch ≈ 80°` replay with exact encoder repeatability:
+- **Degrees & FK Preview**: Waypoint cards and the **Quick Modify** panel display `J1–J6` in **degrees** (`0.1°` increments; saved as radians in `config/waypoints.yaml`) alongside a live **FK Preview (`X, Y, Z`, Roll/Pitch/Yaw°)**. Adjust **`J6`** alone in small `0.5°` steps to square the gripper jaws with a well-plate edge.
+- **Seeded Cartesian Nudge Pad**: Need to drop `2 mm` deeper or shift `1 mm` along `X/Y` without converting coordinates? Select `1 mm`, `2 mm`, or `5 mm` and click **`-Z` / `+Z` / `±X` / `±Y` / `Yaw ±1°`** inside Quick Modify. The backend computes local IK seeded strictly from the saved joint pose (blocking branch flips and table collisions) and updates `joints` in place.
+- **Pre-Flight Check (`Validate Sequence (FK)`)**: Checks URDF joint limits, endpoint FK table clearance (`Z >= 0.010 m`), intermediate joint-space arc clearance across transitions, and flags near-singularity poses if Cartesian Nudge dexterity is reduced.
+- **Step-by-Step Touch-Up**: Switch Execution Mode to **Step-by-Step**, click **START STEP MODE (INIT)**, and press **STEP NEXT WAYPOINT** to inspect alignment at each stop before full cycles. Once all waypoints/cycles finish, the arm automatically returns smoothly to **Safe Home**.
 
 6. **Safe Deactivation**:
    - Click **"Stop Teach Mode & Safe Home"**.
@@ -274,7 +281,30 @@ If you want to fine-tune responsiveness, damping, or thresholds beyond the 3 Web
 
 ---
 
-## 9. 🚨 Troubleshooting & Safety FAQ
+## 9. 📊 Running Batch Reliability & Cycle-Time Benchmarks
+
+The **Visual Grasping** tab includes a built-in **BENCHMARK RECORDER** card to collect grasp reliability and per-stage cycle-time breakdown simultaneously across custom workspace areas (e.g., `5 areas × 30 batches × 4 tubes`):
+
+1. **Enter Custom Area ID & Arm Recording**:
+   - Type any custom **Area ID** in the free-text box (e.g., `center`, `rack_left`, `angled_far`; autocomplete suggests areas already recorded in this session).
+   - Set **Tubes/Batch** (default `4`) and **Target/Area** (default `30`), then click **Arm Recorder** (badge turns green `RECORDING`).
+   - Physical runs persist under `data/benchmarks/<session_id>/` across server restarts; `--dry-run` tests stay isolated in `data/benchmarks/dryrun_test/`.
+2. **Run a Batch Quickly**:
+   - Click **Queue All (#1..N)** in **PICKING QUEUE** (adds all detected tubes left-to-right in 1 click) and press **GRASP QUEUE**.
+   - Each tube logs `yolo_ms`, `rayplane_ms`, `t_approach_s`, `t_pregrasp_s`, `t_plunge_s`, `t_close_s`, `t_retreat_s`, and `t_ready_s`, stopping its cycle timer immediately after **Return to Ready Pose** (`_move_ready`). Missing YOLO detections (`detected < expected`) are auto-recorded as `MISS_DETECT`.
+3. **Fix Human Errors Anytime (No Ruined CSVs)**:
+   - **Per-Tube Verdict / Exclude**: Click any `#1..#4` pill in **Last Batch** to cycle verdicts (`SUCCESS` → `MISS_XY` → `SLIP_RETREAT` → `MISS_DETECT` → `EXCLUDED`).
+   - **Exclude / Restore Batch**: Click **Exclude Batch** to exclude a botched batch from statistics and automatically **decrement that area's active batch counter by 1** (click **Restore Batch** to undo).
+   - **Undo Last Batch**: Click **Undo Last Batch** to permanently remove the latest batch from `trials.csv` / `batches.csv` and decrement the area counter by 1.
+4. **Generate Presentation Charts & Summary Tables**:
+   ```bash
+   python3 scripts/benchmark_report.py --session experiment_default
+   ```
+   Exports `benchmark_summary.md`, `benchmark_summary.json`, `success_rate_by_area.png` (95% Wilson CI), `cycle_time_breakdown.png`, and `reliability_diagnostics.png` into `data/benchmarks/<session>/report/`.
+
+---
+
+## 10. 🚨 Troubleshooting & Safety FAQ
 
 ### Q: Why didn't the robot move when I started the server?
 **A:** This is an intentional safety feature! On startup, the system powers on holding torque so the arm does not sag, but it **never moves automatically**. You must click **"Ready Pose"** when you are ready.

@@ -7,6 +7,7 @@ Tests state management, REST endpoints, left-to-right sorting, and retreat waypo
 import copy
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -28,8 +29,11 @@ from scripts.web_grasp_gui import (
     RobotWorker,
     SystemState,
     WebGuiLoggingHandler,
+    _compute_joint_fk_info,
     _generate_synthetic_bench_frame,
     _generate_synthetic_tubes,
+    _move_joints_min_jerk,
+    _nudge_joints_seeded_ik,
     make_app,
 )
 
@@ -130,7 +134,6 @@ class TestWebGraspGuiLogic(unittest.TestCase):
         self.assertEqual(len(self.state.logs), 1)  # "Telemetry logs cleared."
         self.assertEqual(self.state.error_count, 0)
         self.assertIsNone(self.state.last_error)
-
         # Log info, warning, success
         self.state.log("Information message", level="info")
         self.state.log_warning("Warning: Camera FPS drop")
@@ -381,31 +384,87 @@ class TestWebGraspGuiLogic(unittest.TestCase):
         self.assertTrue(any("Arm returned to Safe Home" in log["text"] for log in self.state.logs))
 
     def test_fixed_sequence_force_controlled_gripper(self) -> None:
-        """Fixed sequence waypoint with gripper='close' invokes compliant force control grasp(force=...)."""
+        """Joint-space Fixed sequence drives ctrl._q_target, invokes grasp/open, and always finishes with safe_home."""
         worker = RobotWorker(self.state)
-        mock_ctrl = Mock(move_to_traj=Mock(return_value=True), _running=True)
+        q_buf = np.zeros(6, dtype=np.float64)
+        recorded_targets: list[np.ndarray] = []
+
+        def _fake_safe_home() -> None:
+            recorded_targets.append(q_buf.copy())
+            q_buf[:] = 0.0
+
+        mock_ctrl = SimpleNamespace(
+            _n=6,
+            _dt=0.01,
+            _running=True,
+            _q_target=q_buf,
+            _traj=[],
+            _moving=False,
+            _send_thread=None,
+            _stop_send=threading.Event(),
+            rebotarm=SimpleNamespace(get_state=lambda: (q_buf.copy(), np.zeros(6), np.zeros(6))),
+            move_to_traj=Mock(return_value=True),
+            safe_home=Mock(side_effect=_fake_safe_home),
+        )
         mock_driver = Mock(grasp=Mock(), open_gripper=Mock())
         self.state.controller = mock_ctrl
         self.state.grasp_driver = mock_driver
         self.state.dry_run = False
         self.state.robot_enabled = True
 
+        q1 = [0.0, -0.5, -0.7, 0.2, 0.5, 0.0]
+        q2 = [0.0, -0.8, -0.9, 0.2, 0.7, 0.0]
         self.state.fixed_waypoints = [
-            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.1, "gripper": "close", "gripper_force": 1.5},
-            {"x": 0.35, "y": 0.0, "z": 0.28, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.1, "gripper": "open", "gripper_force": None},
+            {"joints": q1, "duration": 0.1, "gripper": "close", "gripper_force": 1.5},
+            {"joints": q2, "duration": 0.1, "gripper": "open", "gripper_force": None},
         ]
 
-        worker._execute_fixed_sequence({"mode": "single"})
+        with patch("scripts.web_grasp_gui._wait_motion", wraps=lambda c, d, abort_event=None: c._send_thread.join(timeout=2.0)):
+            worker._execute_fixed_sequence({"mode": "single"})
 
         mock_driver.grasp.assert_called_once_with(force=1.5)
         mock_driver.open_gripper.assert_called_once()
-        self.assertEqual(mock_ctrl.move_to_traj.call_count, 2)
+        mock_ctrl.move_to_traj.assert_not_called()
+        mock_ctrl.safe_home.assert_called_once()
+        self.assertEqual(len(recorded_targets), 1)
+        np.testing.assert_allclose(recorded_targets[0], np.array(q2, dtype=np.float64), atol=1e-4)
+        np.testing.assert_allclose(mock_ctrl._q_target, np.zeros(6, dtype=np.float64), atol=1e-4)
         self.assertIn("Completed successfully", self.state.status_detail)
+        self.assertIn("Safe Home", self.state.status_detail)
+
+    def test_fixed_sequence_safe_home_fallback_without_ctrl_safe_home(self) -> None:
+        """If controller lacks safe_home(), Fixed Motion smoothly homes joints to zero via min-jerk fallback."""
+        worker = RobotWorker(self.state)
+        q_buf = np.zeros(6, dtype=np.float64)
+        mock_ctrl = SimpleNamespace(
+            _n=6,
+            _dt=0.01,
+            _running=True,
+            _q_target=q_buf,
+            _traj=[],
+            _moving=False,
+            _send_thread=None,
+            _stop_send=threading.Event(),
+            rebotarm=SimpleNamespace(get_state=lambda: (q_buf.copy(), np.zeros(6), np.zeros(6))),
+        )
+        self.state.controller = mock_ctrl
+        self.state.grasp_driver = Mock(grasp=Mock(), open_gripper=Mock())
+        self.state.dry_run = False
+        self.state.robot_enabled = True
+        self.state.fixed_waypoints = [
+            {"joints": [0.0, -0.3, -0.4, 0.1, 0.2, 0.0], "duration": 0.05, "gripper": None},
+        ]
+
+        with patch("scripts.web_grasp_gui._wait_motion", wraps=lambda c, d, abort_event=None: c._send_thread.join(timeout=3.0)):
+            worker._execute_fixed_sequence({"mode": "single"})
+
+        np.testing.assert_allclose(mock_ctrl._q_target, np.zeros(6, dtype=np.float64), atol=1e-4)
+        self.assertIn("Safe Home", self.state.status_detail)
 
     def test_fixed_sequence_step_mode_telemetry(self) -> None:
         """Step mode correctly updates status_detail and waits for fixed_step_event."""
         worker = RobotWorker(self.state)
-        mock_ctrl = Mock(move_to_traj=Mock(return_value=True), _running=True)
+        mock_ctrl = Mock(_n=6, _dt=0.01, _q_target=np.zeros(6), _stop_send=threading.Event(), _send_thread=None, _running=True)
         mock_driver = Mock(grasp=Mock(), open_gripper=Mock())
         self.state.controller = mock_ctrl
         self.state.grasp_driver = mock_driver
@@ -413,7 +472,7 @@ class TestWebGraspGuiLogic(unittest.TestCase):
         self.state.robot_enabled = True
 
         self.state.fixed_waypoints = [
-            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.05, "gripper": None},
+            {"joints": [0.0, -0.5, -0.7, 0.2, 0.5, 0.0], "duration": 0.05, "gripper": None},
         ]
 
         # Trigger step event in separate thread after a short delay
@@ -429,49 +488,113 @@ class TestWebGraspGuiLogic(unittest.TestCase):
     def test_fixed_sequence_abort_during_inter_cycle_delay(self) -> None:
         """Emergency Stop interrupts multi-cycle repeat immediately during inter-cycle delay."""
         worker = RobotWorker(self.state)
-        mock_ctrl = Mock(move_to_traj=Mock(return_value=True), _running=True)
+        mock_ctrl = Mock(_n=6, _dt=0.01, _q_target=np.zeros(6), _stop_send=threading.Event(), _send_thread=None, _running=True)
         self.state.controller = mock_ctrl
         self.state.dry_run = False
         self.state.robot_enabled = True
 
         self.state.fixed_waypoints = [
-            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.02, "gripper": None},
+            {"joints": [0.0, -0.5, -0.7, 0.2, 0.5, 0.0], "duration": 0.02, "gripper": None},
         ]
 
         # Set abort event during the inter-cycle delay
         def abort_soon():
-            time.sleep(0.04)
+            time.sleep(0.06)
             worker.abort_event.set()
 
         threading.Thread(target=abort_soon, daemon=True).start()
         with self.assertRaises(ExecutionAborted):
             worker._execute_fixed_sequence({"mode": "repeat", "repeat_count": 5, "inter_cycle_delay_s": 5.0})
 
-    def test_fixed_sequence_table_z_limit_guard(self) -> None:
-        """Waypoint with Z < 0.01m is rejected as unsafe table collision."""
+    def test_fixed_sequence_table_z_limit_guard_and_legacy_rejection(self) -> None:
+        """Waypoints violating FK Z < 0.01m or lacking 'joints' are halted safely."""
         worker = RobotWorker(self.state)
         self.state.dry_run = True
         self.state.robot_enabled = True
+
+        # 1. Pose whose FK points straight down below Z=0.010m (pitch down from neutral elbow)
         self.state.fixed_waypoints = [
-            {"x": 0.35, "y": 0.0, "z": -0.05, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.1},
+            {"joints": [0.0, 1.80, -2.50, -0.50, 0.0, 0.0], "duration": 0.1},
         ]
+        fk = _compute_joint_fk_info(self.state.fixed_waypoints[0]["joints"])
+        if fk["z_safe"]:
+            # Guarantee below-floor FK pose for test stability regardless of model tweaks
+            with patch("scripts.web_grasp_gui._compute_joint_fk_info", return_value={
+                "cartesian": {"x": 0.2, "y": 0.0, "z": -0.02, "roll": 0.0, "pitch": 1.0, "yaw": 0.0, "roll_deg": 0.0, "pitch_deg": 57.3, "yaw_deg": 0.0},
+                "limits_ok": True, "limit_errors": [], "near_limit_warnings": [], "z_safe": False, "sigma_min": 0.1, "near_singularity": False,
+            }):
+                worker._execute_fixed_sequence({"mode": "single"})
+        else:
+            worker._execute_fixed_sequence({"mode": "single"})
+        self.assertIn("failed WP #1", self.state.status_detail)
 
+        # 2. Legacy Cartesian-only waypoint must be refused
+        self.state.fixed_waypoints = [
+            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0, "duration": 0.1},
+        ]
         worker._execute_fixed_sequence({"mode": "single"})
-        self.assertIn("below table limit", self.state.status_detail)
-        self.assertTrue(any("penetrates table boundary" in log["text"] for log in self.state.logs))
+        self.assertIn("failed WP #1", self.state.status_detail)
+        self.assertTrue(any("requires a 6-element 'joints' vector" in log["text"] for log in self.state.logs))
 
-    def test_fixed_sequence_feasibility_validation(self) -> None:
-        """validate_fixed_sequence_feasibility correctly identifies safe and unsafe table heights."""
+    def test_fixed_sequence_feasibility_validation_and_singularity_warning(self) -> None:
+        """validate_fixed_sequence_feasibility checks limits, FK floor, arc collision, and near-singularity."""
         worker = RobotWorker(self.state)
-        wps = [
-            {"x": 0.35, "y": 0.0, "z": 0.25, "roll": 0.0, "pitch": 0.70, "yaw": 0.0},
-            {"x": 0.35, "y": 0.0, "z": 0.005, "roll": 0.0, "pitch": 0.70, "yaw": 0.0}, # Too low
+        # Safe joint pose with J5=0.01 (near wrist singularity -> warning only, still all_valid=True)
+        wps_valid = [
+            {"joints": [0.0, -0.5, -0.7, 0.2, 0.01, 0.0]},
         ]
-        res = worker.validate_fixed_sequence_feasibility(wps)
-        self.assertFalse(res["all_valid"])
-        self.assertTrue(res["details"][0]["z_safe"])
-        self.assertFalse(res["details"][1]["z_safe"])
-        self.assertIn("below table safety limit", res["details"][1]["error"])
+        res_ok = worker.validate_fixed_sequence_feasibility(wps_valid)
+        self.assertTrue(res_ok["all_valid"])
+        self.assertTrue(res_ok["details"][0]["z_safe"])
+        self.assertTrue(res_ok["details"][0]["arc_z_safe"])
+        self.assertTrue(res_ok["details"][0]["near_singularity"])
+        self.assertTrue(len(res_ok["warnings"]) >= 1)
+
+        # Out-of-URDF-limit joint must fail validation (J5 URDF range is [-1.57, 1.57])
+        wps_bad_lim = [
+            {"joints": [0.0, -0.5, -0.7, 0.2, 2.0, 0.0]},
+        ]
+        res_bad = worker.validate_fixed_sequence_feasibility(wps_bad_lim)
+        self.assertFalse(res_bad["all_valid"])
+        self.assertFalse(res_bad["details"][0]["limits_ok"])
+        self.assertIn("URDF limit", res_bad["details"][0]["error"])
+
+    def test_seeded_cartesian_nudge_accuracy_and_guards(self) -> None:
+        """Seeded Cartesian Nudge moves exactly -Z 2mm cleanly and rejects branch flips or floor drops."""
+        q_start = [0.0, -0.8, -1.1, 0.3, 0.8, 0.2]
+        fk_before = _compute_joint_fk_info(q_start)["cartesian"]
+        nudged = _nudge_joints_seeded_ik(q_start, "z", -0.002)
+        fk_after = nudged["fk"]["cartesian"]
+
+        self.assertAlmostEqual(fk_after["x"], fk_before["x"], places=3)
+        self.assertAlmostEqual(fk_after["y"], fk_before["y"], places=3)
+        self.assertAlmostEqual(fk_after["z"], fk_before["z"] - 0.002, places=3)
+        self.assertLess(float(np.max(np.abs(np.array(nudged["joints"]) - np.array(q_start)))), 0.1)
+
+        # Oversized nudge step must be rejected
+        with self.assertRaises(ValueError):
+            _nudge_joints_seeded_ik(q_start, "z", -0.20)
+
+    def test_fixed_sequence_arc_collision_guard(self) -> None:
+        """Intermediate joint-space transition arc dipping below Z=0.010m fails pre-flight validation."""
+        worker = RobotWorker(self.state)
+        wp1 = {"joints": [0.0, -0.5, -0.7, 0.2, 0.5, 0.0]}
+        wp2 = {"joints": [0.5, -0.5, -0.7, 0.2, 0.5, 0.0]}
+        real_fk = _compute_joint_fk_info
+
+        def _fake_fk(q, ctrl=None):
+            res = real_fk(q, ctrl=ctrl)
+            # Simulate midpoint of WP1->WP2 transition arc dipping below 0.010m
+            if 0.1 < float(q[0]) < 0.4:
+                res["cartesian"]["z"] = 0.004
+                res["z_safe"] = False
+            return res
+
+        with patch("scripts.web_grasp_gui._compute_joint_fk_info", side_effect=_fake_fk):
+            val = worker.validate_fixed_sequence_feasibility([wp1, wp2])
+        self.assertFalse(val["all_valid"])
+        self.assertFalse(val["details"][1]["arc_z_safe"])
+        self.assertIn("arc dips to Z=0.004m", val["details"][1]["error"])
 
 
 class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
@@ -625,8 +748,8 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertTrue(json.loads(res_stop.body.decode("utf-8"))["success"])
 
     def test_fixed_sequence_api_endpoints(self) -> None:
-        """POST /api/action run_fixed_sequence, validate_fixed_sequence, and capture_current_pose."""
-        # 1. Capture pose
+        """POST /api/action run_fixed_sequence, validate_fixed_sequence, capture_current_pose, nudge & FK preview."""
+        # 1. Capture pose (returns both Cartesian reference and joints / joints_deg)
         res_cap = self.fetch(
             "/api/action",
             method="POST",
@@ -637,14 +760,16 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         cap_data = json.loads(res_cap.body.decode("utf-8"))
         self.assertTrue(cap_data["success"])
         self.assertIn("x", cap_data["pose"])
+        self.assertEqual(len(cap_data["joints"]), 6)
+        self.assertEqual(len(cap_data["joints_deg"]), 6)
 
-        # 2. Validate fixed sequence
+        # 2. Validate fixed sequence (joint format)
         res_val = self.fetch(
             "/api/action",
             method="POST",
             body=json.dumps({
                 "action": "validate_fixed_sequence",
-                "waypoints": [{"x": 0.35, "y": 0.0, "z": 0.28, "roll": 0.0, "pitch": 0.70, "yaw": 0.0}],
+                "waypoints": [{"joints": [0.0, -0.5, -0.7, 0.2, 0.5, 0.0], "duration": 2.0}],
             }),
             headers={"Content-Type": "application/json"},
         )
@@ -653,7 +778,61 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertTrue(val_data["success"])
         self.assertTrue(val_data["result"]["all_valid"])
 
-        # 3. Run fixed sequence
+        # 3. Seeded Cartesian Nudge API
+        res_nudge = self.fetch(
+            "/api/action",
+            method="POST",
+            body=json.dumps({
+                "action": "nudge_fixed_waypoint",
+                "joints": [0.0, -0.8, -1.1, 0.3, 0.8, 0.2],
+                "axis": "z",
+                "delta": -0.002,
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(res_nudge.code, 200)
+        nudge_data = json.loads(res_nudge.body.decode("utf-8"))
+        self.assertTrue(nudge_data["success"])
+        self.assertEqual(len(nudge_data["joints"]), 6)
+        self.assertIn("cartesian", nudge_data["fk"])
+
+        # 4. FK preview API
+        res_fk = self.fetch(
+            "/api/action",
+            method="POST",
+            body=json.dumps({
+                "action": "joints_fk_preview",
+                "joints": [0.0, -0.5, -0.7, 0.2, 0.5, 0.0],
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(res_fk.code, 200)
+        self.assertTrue(json.loads(res_fk.body.decode("utf-8"))["success"])
+
+        # 5. Export from Teach Mode -> fixed_sequence (both joints and cartesian joints_ref)
+        orig_fixed = copy.deepcopy(self.state.fixed_waypoints)
+        try:
+            self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                body=json.dumps({"action": "stage_add", "mode": "joints", "duration": 2.5, "gripper": "close"}),
+                headers={"Content-Type": "application/json"},
+            )
+            res_commit = self.fetch(
+                "/api/teach/commit",
+                method="POST",
+                body=json.dumps({"action": "commit", "target": "fixed_sequence"}),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(res_commit.code, 200)
+            self.assertTrue(json.loads(res_commit.body.decode("utf-8"))["success"])
+            self.assertTrue(any("joints" in w and len(w["joints"]) == 6 for w in self.state.fixed_waypoints))
+        finally:
+            self.state.fixed_waypoints = orig_fixed
+            self.state.staged_waypoints.clear()
+            self.state.save_waypoints_to_disk()
+
+        # 6. Run fixed sequence
         self.state.robot_enabled = True
         res_run = self.fetch(
             "/api/action",
@@ -764,24 +943,29 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertIn("Move Down", body)
 
     def test_fixed_motion_inline_quick_edit_and_drag_reorder_elements(self) -> None:
-        """Fixed Motion tab includes inline quick-modify and full-row hold-and-drag matching Waypoints Editor."""
+        """Fixed Motion tab includes Joint-Space Quick Modify, Cartesian Nudge Pad, Teach export, and drag reorder."""
         res = self.fetch("/")
         self.assertEqual(res.code, 200)
         body = res.body.decode("utf-8")
-        # Quick Modify hooks & fields
+        # Add form J1-J6 degrees & FK preview
+        for i in range(1, 7):
+            self.assertIn(f"fixed-wp-j{i}", body)
+            self.assertIn(f"edit-fixed-wp-j{i}", body)
+        self.assertIn("fixed-add-fk-preview", body)
+        self.assertIn("edit-fixed-fk-preview", body)
+        # Quick Modify hooks & Seeded Cartesian Nudge Pad
         self.assertIn("openEditFixedWaypoint", body)
         self.assertIn("closeEditFixedWaypoint", body)
         self.assertIn("applyFixedWaypointEdits", body)
         self.assertIn("saveEditFixedWaypoint", body)
-        self.assertIn("edit-fixed-wp-x", body)
-        self.assertIn("edit-fixed-wp-y", body)
-        self.assertIn("edit-fixed-wp-z", body)
-        self.assertIn("edit-fixed-wp-roll", body)
-        self.assertIn("edit-fixed-wp-pitch", body)
-        self.assertIn("edit-fixed-wp-yaw", body)
+        self.assertIn("nudgeFixedWaypoint", body)
+        self.assertIn("setFixedNudgeStep", body)
         self.assertIn("edit-fixed-wp-dur", body)
         self.assertIn("edit-fixed-wp-grip", body)
         self.assertIn("edit-fixed-wp-force", body)
+        # Teach -> Fixed Motion export button
+        self.assertIn("btn-export-teach-fixed", body)
+        self.assertIn("commitTeachWaypoints('fixed_sequence')", body)
         # Hold-and-drag & quick-edit move hooks
         self.assertIn("startFixedWpPointerDrag", body)
         self.assertIn("moveFixedWaypoint", body)
@@ -1995,25 +2179,751 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.state.reload_config()
 
     def test_index_html_javascript_syntax_validity(self) -> None:
-        """Verify embedded JavaScript in INDEX_HTML is valid without syntax errors."""
-        res = self.fetch("/")
-        self.assertEqual(res.code, 200)
-        body = res.body.decode("utf-8")
-        scripts = re.findall(r"<script>(.*?)</script>", body, re.DOTALL)
-        self.assertGreaterEqual(len(scripts), 1)
-        js_code = scripts[0]
+        """Verify embedded JavaScript and inline handlers in INDEX_HTML are valid without syntax errors."""
+        import glob
         import shutil
         import subprocess
         import tempfile
-        if shutil.which("node"):
-            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
-                tf.write(js_code)
-                tf_path = tf.name
+
+        res = self.fetch("/")
+        self.assertEqual(res.code, 200)
+        body = res.body.decode("utf-8")
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", body, re.DOTALL)
+        self.assertGreaterEqual(len(scripts), 1)
+        js_code = "\n".join(scripts)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            candidates = sorted(glob.glob(str(Path.home() / ".nvm/versions/node/*/bin/node")))
+            if candidates:
+                node_bin = candidates[-1]
+        self.assertIsNotNone(node_bin, "Node.js binary is required to validate embedded JavaScript syntax")
+
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+            tf.write(js_code)
+            tf_path = tf.name
+        try:
+            proc = subprocess.run([node_bin, "-c", tf_path], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"JavaScript syntax error in INDEX_HTML: {proc.stderr}")
+        finally:
+            Path(tf_path).unlink(missing_ok=True)
+
+        # Verify critical UI handler functions exist in script and HTML div tags balance cleanly
+        html_before_script = body.split("<script")[0]
+        self.assertEqual(
+            len(re.findall(r"<div\b", html_before_script)),
+            len(re.findall(r"</div>", html_before_script)),
+            "Unbalanced <div> tags in INDEX_HTML markup",
+        )
+        for fn_name in (
+            "switchTab",
+            "switchSettingsSubtab",
+            "toggleWpForceField",
+            "toggleFixedWpForceField",
+            "toggleTeachForceField",
+            "useTeachJ7OpenWidth",
+            "updateTeachStagedOpenWidth",
+            "loadRackPicking",
+            "scanRackMarker",
+            "startRackExecution",
+            "stepRackExecution",
+        ):
+            self.assertRegex(js_code, rf"\bfunction\s+{re.escape(fn_name)}\s*\(")
+
+        # Keep template and script comfortably below 500 KiB diff-preview truncation limit
+        self.assertLess((PROJECT_ROOT / "scripts" / "web_grasp_gui.py").stat().st_size, 512000)
+        self.assertLess((PROJECT_ROOT / "scripts" / "web_grasp_gui.html").stat().st_size, 512000)
+
+    def test_benchmark_recorder_api_queue_all_and_execution_logging_isolation(self) -> None:
+        """Verify Queue All, custom Area ID, /api/benchmark exclude/undo, CSV export, and non-crashing log errors."""
+        import tempfile
+        from utils.benchmark_utils import BenchmarkRecorder, TRIAL_COLUMNS, _read_csv_rows
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_bench = self.state.benchmark
             try:
-                proc = subprocess.run(["node", "-c", tf_path], capture_output=True, text=True)
-                self.assertEqual(proc.returncode, 0, f"JavaScript syntax error in INDEX_HTML: {proc.stderr}")
+                self.state.benchmark = BenchmarkRecorder(Path(tmpdir), dry_run=True)
+
+                # 1. HTML contains free-text area input and exclude/undo controls
+                html = self.fetch("/").body.decode("utf-8")
+                self.assertIn('id="bench-area-id"', html)
+                self.assertIn('id="btn-queue-all"', html)
+                self.assertIn('id="btn-bench-exclude-batch"', html)
+                self.assertIn('id="btn-bench-undo-batch"', html)
+
+                # 2. Configure custom Area ID & arm
+                res_cfg = self.fetch(
+                    "/api/benchmark",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({
+                        "action": "configure",
+                        "armed": True,
+                        "area_id": "custom_rack_nw",
+                        "expected_tubes": 3,
+                        "target_batches": 30,
+                    }),
+                )
+                self.assertEqual(res_cfg.code, 200)
+                cfg_json = json.loads(res_cfg.body.decode("utf-8"))
+                self.assertTrue(cfg_json["armed"])
+                self.assertEqual(cfg_json["area_id"], "custom_rack_nw")
+
+                # 3. Populate 2 synthetic detected tubes & click Queue All (#1..N)
+                self.state.detected_tubes = [
+                    {
+                        "id": 1, "class_name": "tube", "conf": 0.92,
+                        "bbox_xyxy": [10, 20, 40, 80], "center_px": [25, 50],
+                        "position_cam": [0.0, 0.0, 0.3], "jaw_width_m": 0.018,
+                        "p_base": np.array([0.35, -0.04, 0.17]),
+                    },
+                    {
+                        "id": 2, "class_name": "tube", "conf": 0.88,
+                        "bbox_xyxy": [80, 20, 110, 80], "center_px": [95, 50],
+                        "position_cam": [0.0, 0.05, 0.3], "jaw_width_m": 0.018,
+                        "p_base": np.array([0.35, 0.04, 0.17]),
+                    },
+                ]
+                self.state.last_yolo_ms = 11.2
+                self.state.last_rayplane_ms = 0.35
+
+                res_q = self.fetch(
+                    "/api/queue",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "add_all"}),
+                )
+                self.assertEqual(res_q.code, 200)
+                self.assertEqual(json.loads(res_q.body.decode("utf-8"))["added"], 2)
+
+                # 4. Run simulated queue -> should log 2 tube rows + 1 MISS_DETECT (detected=2 < expected=3)
+                self.state.dry_run = True
+                self.state.robot_enabled = True
+                worker = RobotWorker(self.state)
+                with patch("scripts.web_grasp_gui._move_ready", return_value=None):
+                    worker._execute_queue()
+
+                rows = _read_csv_rows(self.state.benchmark.trials_path, TRIAL_COLUMNS)
+                self.assertEqual(len(rows), 3)
+                self.assertEqual([r["outcome"] for r in rows], ["SUCCESS", "SUCCESS", "MISS_DETECT"])
+                self.assertEqual(self.state.benchmark.get_status_summary()["area_counts"]["custom_rack_nw"], 1)
+                batch_id = rows[0]["batch_id"]
+
+                # 5. Exclude batch via API -> counter decrements 1 -> 0; restore -> returns to 1; undo -> deleted
+                res_ex = self.fetch(
+                    "/api/benchmark",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "exclude_batch", "batch_id": batch_id, "excluded": True}),
+                )
+                self.assertEqual(json.loads(res_ex.body.decode("utf-8"))["area_counts"]["custom_rack_nw"], 0)
+
+                res_re = self.fetch(
+                    "/api/benchmark",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "exclude_batch", "batch_id": batch_id, "excluded": False}),
+                )
+                self.assertEqual(json.loads(res_re.body.decode("utf-8"))["area_counts"]["custom_rack_nw"], 1)
+
+                res_csv = self.fetch("/api/benchmark/export")
+                self.assertEqual(res_csv.code, 200)
+                self.assertIn("custom_rack_nw", res_csv.body.decode("utf-8"))
+
+                res_undo = self.fetch(
+                    "/api/benchmark",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "undo_last_batch", "batch_id": batch_id}),
+                )
+                self.assertEqual(json.loads(res_undo.body.decode("utf-8"))["total_valid_batches"], 0)
+
+                # 6. Fault isolation: disk write failure in record_trial MUST NOT crash _execute_queue
+                self.state.add_all_to_queue()
+                with patch.object(self.state.benchmark, "record_trial", side_effect=OSError("disk full")), \
+                     patch("scripts.web_grasp_gui._move_ready", return_value=None):
+                    worker._execute_queue()
+                self.assertEqual(len(self.state.queue), 0)
+                self.assertTrue(any("Failed to log tube trial" in l["text"] for l in self.state.logs))
             finally:
-                Path(tf_path).unlink(missing_ok=True)
+                self.state.benchmark = orig_bench
+                self.state.queue.clear()
+                self.state.detected_tubes.clear()
+
+    def test_teach_and_waypoint_editor_custom_gripper_force(self) -> None:
+        """Teach & Record and Waypoint Editor support custom gripper_force, commit cleanly, and pass it in CV queue execution."""
+        html = self.fetch("/").body.decode("utf-8")
+        for marker in (
+            'id="teach-record-force"',
+            'id="app-force"',
+            'id="ret-force"',
+            'id="edit-wp-force"',
+            "toggleTeachForceField",
+            "updateTeachStagedForce",
+            "toggleWpForceField",
+        ):
+            self.assertIn(marker, html)
+
+        orig_wps_text = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_app = copy.deepcopy(self.state.approach_waypoints)
+        orig_ret = copy.deepcopy(self.state.retreat_waypoints)
+        orig_fix = copy.deepcopy(self.state.fixed_waypoints)
+        orig_staged = copy.deepcopy(self.state.staged_waypoints)
+        orig_ctrl = self.state.controller
+        orig_driver = self.state.grasp_driver
+        orig_dry = self.state.dry_run
+        try:
+            with self.state.lock:
+                self.state.staged_waypoints.clear()
+
+            # 1. Stage in Teach with custom closing force 0.75 Nm
+            res_add = self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "stage_add", "mode": "joints", "duration": 2.0, "gripper": "close", "gripper_force": 0.75}),
+            )
+            self.assertEqual(res_add.code, 200)
+            staged = json.loads(res_add.body.decode("utf-8"))["staged_waypoints"]
+            self.assertEqual(staged[0]["gripper_force"], 0.75)
+
+            # 2. Inline stage_update updates and clamps force cleanly
+            res_upd = self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "stage_update", "index": 0, "gripper_force": 0.65}),
+            )
+            self.assertEqual(res_upd.code, 200)
+            self.assertEqual(json.loads(res_upd.body.decode("utf-8"))["staged_waypoints"][0]["gripper_force"], 0.65)
+
+            # 3. Commit to retreat, approach, and fixed_sequence preserves 0.65 (not fixed 1.2)
+            for target in ("retreat", "fixed_sequence"):
+                res_commit = self.fetch(
+                    "/api/teach/commit",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "commit", "target": target}),
+                )
+                self.assertEqual(res_commit.code, 200)
+                self.assertTrue(json.loads(res_commit.body.decode("utf-8"))["success"])
+            self.assertEqual(self.state.retreat_waypoints[-1]["gripper_force"], 0.65)
+            self.assertEqual(self.state.fixed_waypoints[-1]["gripper_force"], 0.65)
+
+            # 4. WaypointsApiHandler preserves force for 'close' and strips for 'open'
+            res_wp = self.fetch(
+                "/api/waypoints",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({
+                    "approach": [{"dx": 0.0, "dy": 0.0, "dz": 0.05, "duration": 1.0, "gripper": "close", "gripper_force": 0.55}],
+                    "retreat": [{"dx": 0.0, "dy": 0.0, "dz": 0.1, "duration": 1.0, "gripper": "open", "gripper_force": 0.9}],
+                    "save_to_disk": False,
+                }),
+            )
+            self.assertEqual(res_wp.code, 200)
+            self.assertEqual(self.state.approach_waypoints[0]["gripper_force"], 0.55)
+            self.assertNotIn("gripper_force", self.state.retreat_waypoints[0])
+
+            # 5. CV _execute_queue passes custom Approach gripper_force=0.55 to GraspDriver.grasp
+            mock_ctrl = Mock()
+            mock_ctrl.move_to_traj.return_value = True
+            mock_driver = Mock()
+            mock_driver.grasp.return_value = True
+            mock_driver.get_gripper_distance_m.return_value = 0.028
+            self.state.dry_run = False
+            self.state.robot_enabled = True
+            self.state.controller = mock_ctrl
+            self.state.grasp_driver = mock_driver
+            self.state.detected_tubes = [{
+                "id": 1, "class_name": "falcon tube", "conf": 0.9, "bbox_xyxy": [100, 100, 140, 180],
+                "p_base": np.array([0.35, 0.0, 0.17]), "position_cam": np.array([0.0, 0.0, 0.3]),
+                "jaw_width_m": 0.03, "center_px": (120, 140),
+            }]
+            self.state.queue.clear()
+            self.state.add_to_queue(1)
+            worker = RobotWorker(self.state)
+            with patch("scripts.web_grasp_gui._wait_motion", return_value=None), \
+                 patch("scripts.web_grasp_gui._move_ready", return_value=None):
+                worker._execute_queue()
+            force_calls = [c.kwargs.get("force") for c in mock_driver.grasp.call_args_list]
+            self.assertIn(0.55, force_calls)
+        finally:
+            self.state.waypoints_cfg_path.write_text(orig_wps_text, encoding="utf-8")
+            self.state.approach_waypoints = orig_app
+            self.state.retreat_waypoints = orig_ret
+            self.state.fixed_waypoints = orig_fix
+            self.state.staged_waypoints = orig_staged
+            self.state.controller = orig_ctrl
+            self.state.grasp_driver = orig_driver
+            self.state.dry_run = orig_dry
+            self.state.queue.clear()
+            self.state.detected_tubes.clear()
+
+    def test_custom_gripper_open_width_across_teach_fixed_and_waypoints(self) -> None:
+        """Teach & Record, Fixed Motion, and CV Approach/Retreat support custom open width while CV Ready stays 0.055m."""
+        from types import SimpleNamespace
+        from scripts.fixed_path_grasp import (
+            GRIPPER_READY_OPEN_M as cli_ready_open_m,
+            _handle_waypoint_gripper as cli_handle_waypoint_gripper,
+        )
+
+        # 0. HTML/JS markers rendered
+        res_html = self.fetch("/")
+        self.assertEqual(res_html.code, 200)
+        html = res_html.body.decode("utf-8")
+        for marker in (
+            'id="teach-record-open-mm"',
+            'id="fixed-wp-open-mm"',
+            'id="app-open-mm"',
+            'id="ret-open-mm"',
+            'id="edit-wp-open-mm"',
+            'id="edit-fixed-wp-open-mm"',
+            "updateTeachStagedOpenWidth",
+            "useTeachJ7OpenWidth",
+        ):
+            self.assertIn(marker, html)
+
+        orig_wps_text = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_app = list(self.state.approach_waypoints)
+        orig_ret = list(self.state.retreat_waypoints)
+        orig_fix = list(self.state.fixed_waypoints)
+        orig_staged = list(self.state.staged_waypoints)
+        orig_ctrl = self.state.controller
+        orig_driver = self.state.grasp_driver
+        orig_dry = self.state.dry_run
+        orig_enabled = self.state.robot_enabled
+        orig_ready_open_m = self.state.gripper_ready_open_m
+
+        try:
+            self.state.gripper_ready_open_m = 0.055
+            self.state.staged_waypoints.clear()
+
+            # 1. Teach stage_add with custom open width (88 mm -> 0.088 m)
+            res_add = self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({
+                    "action": "stage_add",
+                    "mode": "joints",
+                    "duration": 2.0,
+                    "gripper": "open",
+                    "gripper_open_m": 0.088,
+                }),
+            )
+            self.assertEqual(res_add.code, 200)
+            staged = json.loads(res_add.body.decode("utf-8"))["staged_waypoints"]
+            self.assertAlmostEqual(staged[0]["gripper_open_m"], 0.088, places=4)
+
+            # 2. Inline stage_update clamps >0.096 and updates cleanly to 0.072 m
+            res_clamp = self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "stage_update", "index": 0, "gripper_open_m": 0.25}),
+            )
+            self.assertEqual(res_clamp.code, 200)
+            self.assertAlmostEqual(
+                json.loads(res_clamp.body.decode("utf-8"))["staged_waypoints"][0]["gripper_open_m"],
+                0.096,
+                places=4,
+            )
+            res_upd = self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "stage_update", "index": 0, "gripper_open_m": 0.072}),
+            )
+            self.assertEqual(res_upd.code, 200)
+            self.assertAlmostEqual(
+                json.loads(res_upd.body.decode("utf-8"))["staged_waypoints"][0]["gripper_open_m"],
+                0.072,
+                places=4,
+            )
+
+            # 3. Commit from Teach -> CV retreat (and fixed_sequence) preserves gripper_open_m=0.072
+            for target in ("retreat", "fixed_sequence"):
+                res_commit = self.fetch(
+                    "/api/teach/commit",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "commit", "target": target}),
+                )
+                self.assertEqual(res_commit.code, 200)
+                self.assertTrue(json.loads(res_commit.body.decode("utf-8"))["success"])
+            self.assertAlmostEqual(self.state.retreat_waypoints[-1]["gripper_open_m"], 0.072, places=4)
+            self.assertAlmostEqual(self.state.fixed_waypoints[-1]["gripper_open_m"], 0.072, places=4)
+
+            # 4. WaypointsApiHandler preserves gripper_open_m on 'open', strips on 'close'
+            teach_retreat_wp = dict(self.state.retreat_waypoints[-1])
+            res_wp = self.fetch(
+                "/api/waypoints",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({
+                    "approach": [{"dx": 0.0, "dy": 0.0, "dz": 0.05, "duration": 1.0, "gripper": "open", "gripper_open_m": 0.082}],
+                    "retreat": [
+                        teach_retreat_wp,
+                        {"dx": 0.0, "dy": 0.0, "dz": 0.1, "duration": 1.0, "gripper": "close", "gripper_force": 0.9, "gripper_open_m": 0.04},
+                    ],
+                    "fixed_sequence": [
+                        {"joints": [0.0, -0.5, -0.7, 0.2, 0.5, 0.0], "duration": 0.1, "gripper": "open", "gripper_open_m": 0.091},
+                        {"joints": [0.0, -0.6, -0.8, 0.2, 0.6, 0.0], "duration": 0.1, "gripper": "open"},
+                    ],
+                    "save_to_disk": False,
+                }),
+            )
+            self.assertEqual(res_wp.code, 200)
+            self.assertAlmostEqual(self.state.approach_waypoints[0]["gripper_open_m"], 0.082, places=4)
+            self.assertAlmostEqual(self.state.retreat_waypoints[0]["gripper_open_m"], 0.072, places=4)
+            self.assertNotIn("gripper_open_m", self.state.retreat_waypoints[1])
+            self.assertAlmostEqual(self.state.fixed_waypoints[0]["gripper_open_m"], 0.091, places=4)
+            self.assertIsNone(self.state.fixed_waypoints[1]["gripper_open_m"])
+
+            # 5. CV _execute_queue executes custom Approach (0.082m) + Teach-committed Retreat (0.072m)
+            #    while Ready Pose still opens to gripper_ready_open_m=0.055m
+            mock_ctrl = Mock()
+            mock_ctrl.move_to_traj.return_value = True
+            mock_driver = Mock()
+            mock_driver.grasp.return_value = True
+            mock_driver.get_gripper_distance_m.return_value = 0.028
+            self.state.dry_run = False
+            self.state.robot_enabled = True
+            self.state.controller = mock_ctrl
+            self.state.grasp_driver = mock_driver
+            self.state.detected_tubes = [{
+                "id": 1, "class_name": "falcon tube", "conf": 0.9, "bbox_xyxy": [100, 100, 140, 180],
+                "p_base": np.array([0.35, 0.0, 0.17]), "position_cam": np.array([0.0, 0.0, 0.3]),
+                "jaw_width_m": 0.03, "center_px": (120, 140),
+            }]
+            self.state.queue.clear()
+            self.state.add_to_queue(1)
+            worker = RobotWorker(self.state)
+            with patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_queue()
+
+            cv_open_widths = [c.kwargs.get("distance_m") for c in mock_driver.open_gripper.call_args_list]
+            self.assertEqual(cv_open_widths, [0.082, 0.072, 0.055])
+
+            # 6. Fixed Motion _execute_fixed_sequence uses 0.091m for WP #1 and falls back to 0.055m for WP #2
+            q_buf = np.zeros(6, dtype=np.float64)
+            fixed_ctrl = SimpleNamespace(
+                _n=6, _dt=0.01, _running=True, _q_target=q_buf, _traj=[], _moving=False,
+                _send_thread=None, _stop_send=threading.Event(),
+                safe_home=Mock(return_value=True),
+                rebotarm=SimpleNamespace(get_state=lambda: (q_buf.copy(), np.zeros(6), np.zeros(6))),
+            )
+            fixed_driver = Mock()
+            self.state.controller = fixed_ctrl
+            self.state.grasp_driver = fixed_driver
+            with patch("scripts.web_grasp_gui._wait_motion", wraps=lambda c, d, abort_event=None: c._send_thread.join(timeout=2.0)):
+                worker._execute_fixed_sequence({"mode": "single"})
+            fixed_open_widths = [c.kwargs.get("distance_m") for c in fixed_driver.open_gripper.call_args_list]
+            self.assertEqual(fixed_open_widths, [0.091, 0.055])
+
+            # 7. CLI helper in fixed_path_grasp.py also honors gripper_open_m
+            cli_driver = Mock()
+            cli_handle_waypoint_gripper(cli_driver, "open", gripper_open_m=0.078)
+            cli_handle_waypoint_gripper(cli_driver, "open")
+            cli_widths = [c.kwargs.get("distance_m") for c in cli_driver.open_gripper.call_args_list]
+            self.assertEqual(cli_widths[0], 0.078)
+            self.assertAlmostEqual(cli_widths[1], cli_ready_open_m, places=4)
+        finally:
+            self.state.waypoints_cfg_path.write_text(orig_wps_text, encoding="utf-8")
+            self.state.approach_waypoints = orig_app
+            self.state.retreat_waypoints = orig_ret
+            self.state.fixed_waypoints = orig_fix
+            self.state.staged_waypoints = orig_staged
+            self.state.controller = orig_ctrl
+            self.state.grasp_driver = orig_driver
+            self.state.dry_run = orig_dry
+            self.state.robot_enabled = orig_enabled
+            self.state.gripper_ready_open_m = orig_ready_open_m
+            self.state.queue.clear()
+            self.state.detected_tubes.clear()
+
+    def test_rack_picking_option_b_apis_execution_and_edge_cases(self) -> None:
+        """Full end-to-end tests and edge cases for AprilTag 36h11 Option B Rack Picking."""
+        from types import SimpleNamespace
+        from calibration.aruco_pose import MarkerPose
+        from scripts.web_grasp_gui import (
+            _default_rack_picking_config,
+            _sanitize_rack_picking_config,
+            _compute_rack_floor_plan,
+        )
+
+        # 0. HTML markers and overlay switching
+        res_html = self.fetch("/")
+        self.assertEqual(res_html.code, 200)
+        html = res_html.body.decode("utf-8")
+        for marker in (
+            'id="tab-rack-picking"',
+            'id="rack-dx-pre"',
+            'id="rack-slide-x"',
+            'id="rack-floors-list"',
+            'id="rack-post-retreat-list"',
+            'id="btn-export-teach-rack"',
+        ):
+            self.assertIn(marker, html)
+
+        res_ov = self.fetch(
+            "/api/calib/overlay",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"tab": "rack-picking"}),
+        )
+        self.assertEqual(res_ov.code, 200)
+        self.assertEqual(json.loads(res_ov.body.decode("utf-8"))["overlay_mode"], "rack_picking")
+
+        orig_wps_text = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_rack = copy.deepcopy(self.state.rack_picking)
+        orig_ctrl = self.state.controller
+        orig_driver = self.state.grasp_driver
+        orig_dry = self.state.dry_run
+        orig_enabled = self.state.robot_enabled
+        orig_he = self.state.T_hand_eye
+        orig_marker_det = self.state.rack_marker_detected
+        orig_marker_xyz = self.state.rack_marker_xyz
+        orig_floors_plan = self.state.rack_computed_floors
+        orig_staged = list(self.state.staged_waypoints)
+        orig_ready_open_m = self.state.gripper_ready_open_m
+
+        try:
+            # 1. Defaults & sanitization edge cases (NaN/clamping/legacy YAML without rack_picking)
+            defs = _default_rack_picking_config(self.state.cfg)
+            self.assertEqual(defs["marker"]["dict_id"], 20)
+            self.assertEqual(defs["marker"]["marker_id"], 0)
+            self.assertEqual(defs["marker"]["size_m"], 0.020)
+            self.assertEqual(defs["approach_rpy"], {"roll": 0.0, "pitch": 0.0, "yaw": 0.0})
+
+            san = _sanitize_rack_picking_config({
+                "marker": {"dict_id": "bad", "marker_id": -5, "size_m": 9.9, "avg_frames": 999},
+                "gripper": {"open_m": 0.5, "close_force_nm": 99.0},
+                "offsets": {"dx_pre_m": float("nan"), "dy_m": 0.01, "slide_x_m": 0.9},
+                "floors": [{"name": "F1", "dz_m": float("nan"), "enabled": True}],
+            }, cfg=self.state.cfg)
+            self.assertEqual(san["marker"]["marker_id"], 0)
+            self.assertEqual(san["marker"]["size_m"], 0.30)
+            self.assertEqual(san["marker"]["avg_frames"], 30)
+            self.assertEqual(san["gripper"]["open_m"], 0.096)
+            self.assertEqual(san["gripper"]["close_force_nm"], 2.0)
+            self.assertEqual(san["offsets"]["slide_x_m"], 0.25)
+            self.assertTrue(math.isfinite(san["offsets"]["dx_pre_m"]))
+            self.assertTrue(math.isfinite(san["floors"][0]["dz_m"]))
+
+            # Legacy waypoints.yaml without rack_picking loads cleanly and keeps Visual Grasping ready_open_m
+            wps_doc = yaml.safe_load(orig_wps_text) or {}
+            wps_doc.pop("rack_picking", None)
+            self.state.waypoints_cfg_path.write_text(yaml.safe_dump(wps_doc, sort_keys=False), encoding="utf-8")
+            self.state.reload_waypoints_from_disk()
+            self.assertEqual(self.state.rack_picking["marker"]["size_m"], 0.020)
+            self.assertAlmostEqual(self.state.gripper_ready_open_m, orig_ready_open_m, places=4)
+
+            # 2. Pre-flight IK & geometry checks (Pregrasp == Retreat; Grasp == Pregrasp + slide_x; Z/J4 failure caught)
+            good_cfg = _sanitize_rack_picking_config({
+                "offsets": {"dx_pre_m": -0.076, "dy_m": 0.0, "slide_x_m": 0.076},
+                "approach_rpy": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                "seed_joints": [round(float(np.radians(v)), 5) for v in (48.6, -73.0, -26.1, -46.9, 48.6, 0.0)],
+                "floors": [
+                    {"name": "Floor 1", "dz_m": -0.04, "enabled": True},
+                    {"name": "Floor 2", "dz_m": -0.07, "enabled": True},
+                    {"name": "Floor 3", "dz_m": -0.35, "enabled": False},  # disabled unreachable floor
+                ],
+            }, cfg=self.state.cfg)
+            plan_ok = _compute_rack_floor_plan([0.333, 0.170, 0.270], good_cfg)
+            self.assertTrue(plan_ok["all_selected_valid"])
+            self.assertEqual(plan_ok["selected_count"], 2)
+            for fl in plan_ok["floors"][:2]:
+                self.assertTrue(fl["valid"], fl.get("error"))
+                self.assertEqual(fl["pregrasp_pose"], fl["retreat_pose"])
+                self.assertAlmostEqual(fl["grasp_pose"]["x"], fl["pregrasp_pose"]["x"] + 0.076, places=4)
+                self.assertEqual(fl["grasp_pose"]["y"], fl["pregrasp_pose"]["y"])
+                self.assertEqual(fl["grasp_pose"]["z"], fl["pregrasp_pose"]["z"])
+                self.assertEqual(fl["grasp_pose"]["roll"], 0.0)
+                self.assertEqual(fl["grasp_pose"]["pitch"], 0.0)
+                self.assertEqual(fl["grasp_pose"]["yaw"], 0.0)
+            self.assertFalse(plan_ok["floors"][2]["valid"])  # Z < 0.010 flagged cleanly even though unchecked
+
+            # 3. API GET, POST update, preview_plan, compute_offsets_from_live_pose, and Teach export
+            self.state.rack_marker_xyz = [0.333, 0.170, 0.270]
+            self.state.rack_marker_detected = True
+            res_get = self.fetch("/api/rack")
+            self.assertEqual(res_get.code, 200)
+            self.assertIn("rack_picking", json.loads(res_get.body.decode("utf-8")))
+
+            res_upd = self.fetch(
+                "/api/rack",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "update", "rack_picking": good_cfg, "save_to_disk": True}),
+            )
+            self.assertEqual(res_upd.code, 200)
+            self.assertTrue(json.loads(res_upd.body.decode("utf-8"))["computed_floors"]["all_selected_valid"])
+
+            with patch("scripts.web_grasp_gui._get_live_arm_pose", return_value={
+                "joints": [0.0] * 6, "joints_deg": [0.0] * 6,
+                "cartesian": {"x": 0.250, "y": 0.165, "z": 0.232, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            }):
+                res_off = self.fetch(
+                    "/api/rack",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "compute_offsets_from_live_pose", "target": "all_floor", "floor_index": 0, "save_to_disk": False}),
+                )
+            self.assertEqual(res_off.code, 200)
+            off_data = json.loads(res_off.body.decode("utf-8"))["rack_picking"]
+            self.assertAlmostEqual(off_data["offsets"]["dx_pre_m"], 0.250 - 0.333, places=4)
+            self.assertAlmostEqual(off_data["offsets"]["dy_m"], 0.165 - 0.170, places=4)
+            self.assertAlmostEqual(off_data["floors"][0]["dz_m"], 0.232 - 0.270, places=4)
+
+            # Restore clean offsets + export Post-Retreat Waypoints via TeachApiHandler
+            self.state.rack_picking = copy.deepcopy(good_cfg)
+            self.state.staged_waypoints.clear()
+            for cmd, kw in (("close", {"gripper_force": 0.55}), ("open", {"gripper_open_m": 0.085})):
+                self.fetch(
+                    "/api/teach/stage",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "stage_add", "mode": "joints", "duration": 1.0, "gripper": cmd, **kw}),
+                )
+            res_commit = self.fetch(
+                "/api/teach/commit",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "commit", "target": "rack_post_retreat"}),
+            )
+            self.assertEqual(res_commit.code, 200)
+            self.assertEqual(len(self.state.rack_picking["post_retreat_waypoints"]), 2)
+            self.assertAlmostEqual(self.state.rack_picking["post_retreat_waypoints"][0]["gripper_force"], 0.55, places=2)
+            self.assertAlmostEqual(self.state.rack_picking["post_retreat_waypoints"][1]["gripper_open_m"], 0.085, places=4)
+
+            # 4. Worker scan & Option B edge cases + execution verification
+            worker = RobotWorker(self.state)
+            self.state.T_hand_eye = np.eye(4, dtype=np.float64)
+            self.state.robot_enabled = True
+
+            # Edge Case A: missing marker aborts cleanly without moving into rack
+            self.state.dry_run = True
+            self.state._rack_force_real_detect = True
+            self.state.latest_raw_frame = None
+            with self.assertRaises(RuntimeError):
+                worker._execute_rack_scan(move_to_ready=False)
+            self.state._rack_force_real_detect = False
+
+            # Edge Case B: multi-frame median filters 1 extreme outlier
+            q_live = np.zeros(6, dtype=np.float64)
+            mock_ctrl = SimpleNamespace(
+                _n=6, _dt=0.01, _running=True, _q_target=q_live.copy(), _traj=[], _moving=False,
+                _send_thread=None, _stop_send=threading.Event(),
+                move_to_traj=Mock(return_value=True),
+                rebotarm=SimpleNamespace(get_state=lambda: (q_live.copy(), np.zeros(6), np.zeros(6))),
+            )
+            mock_driver = Mock()
+            mock_driver.grasp.return_value = True
+            mock_driver.get_tcp_pose.return_value = np.eye(4, dtype=np.float64)
+            self.state.controller = mock_ctrl
+            self.state.grasp_driver = mock_driver
+            self.state.dry_run = False
+
+            det_seq = [
+                MarkerPose(id=0, T_marker2cam=np.array([[1,0,0, 9.9],[0,1,0, 9.9],[0,0,1, 9.9],[0,0,0,1]], dtype=float)),  # outlier
+            ] + [
+                MarkerPose(id=0, T_marker2cam=np.array([[0,-1,0, 0.333],[1,0,0, 0.170],[0,0,1, 0.270],[0,0,0,1]], dtype=float))
+                for _ in range(7)
+            ]
+            self.state.latest_raw_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+            self.state.live_camera_K = np.eye(3, dtype=np.float64)
+            self.state.live_camera_D = np.zeros((1, 5), dtype=np.float64)
+            with patch("scripts.web_grasp_gui._wait_motion", return_value=None), \
+                 patch("scripts.web_grasp_gui._cam_to_base", return_value=np.eye(4, dtype=np.float64)), \
+                 patch("scripts.web_grasp_gui.ArUcoDetector.detect", side_effect=det_seq):
+                scanned_xyz = worker._execute_rack_scan(move_to_ready=True)
+            self.assertEqual(scanned_xyz, [0.333, 0.17, 0.27])
+
+            # Edge Case C: Empty post_retreat_waypoints aborts before any floor motion
+            mock_ctrl.move_to_traj.reset_mock()
+            saved_pr = list(self.state.rack_picking["post_retreat_waypoints"])
+            self.state.rack_picking["post_retreat_waypoints"] = []
+            worker._execute_rack_picking({"mode": "all", "scan_first": False})
+            self.assertIn("empty", self.state.status_detail.lower())
+            mock_ctrl.move_to_traj.assert_not_called()
+            self.state.rack_picking["post_retreat_waypoints"] = saved_pr
+
+            # Edge Case D: Unreachable enabled floor rejected in pre-flight before moving
+            self.state.rack_picking["floors"][2]["enabled"] = True
+            worker._execute_rack_picking({"mode": "all", "scan_first": False})
+            self.assertIn("pre-flight", self.state.status_detail.lower())
+            mock_ctrl.move_to_traj.assert_not_called()
+            self.state.rack_picking["floors"][2]["enabled"] = False
+
+            # Edge Case E: Mid-slide Cartesian move_to_traj failure halts BEFORE grasping
+            mock_ctrl.move_to_traj.side_effect = [False]
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_rack_picking({"mode": "all", "scan_first": False})
+            mock_driver.grasp.assert_not_called()
+            self.assertIn("failed", self.state.status_detail.lower())
+
+            # Full nominal Option B execution across 2 enabled floors + 2 Post-Retreat WPs
+            mock_ctrl.move_to_traj.side_effect = None
+            mock_ctrl.move_to_traj.return_value = True
+            mock_ctrl.move_to_traj.reset_mock()
+            mock_driver.open_gripper.reset_mock()
+            mock_driver.grasp.reset_mock()
+            joint_targets: list[list[float]] = []
+
+            def _fake_mj(ctrl_arg, q_tgt, duration=2.0, abort_event=None, max_joint_vel_rps=3.0):
+                joint_targets.append([round(float(v), 5) for v in q_tgt])
+                return 0.05
+
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", side_effect=_fake_mj), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_rack_picking({"mode": "all", "scan_first": False})
+
+            # 2 floors * (Grasp + Retreat) + 1 final return to Scan Ready Pose = 5 move_to_traj calls
+            self.assertEqual(mock_ctrl.move_to_traj.call_count, 5)
+            calls = mock_ctrl.move_to_traj.call_args_list
+            # Floor 1 Grasp (+X) and Retreat (-X)
+            self.assertEqual(calls[0].args[:6], (0.333, 0.17, 0.23, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[1].args[:6], (0.257, 0.17, 0.23, 0.0, 0.0, 0.0))
+            # Floor 2 Grasp (+X) and Retreat (-X)
+            self.assertEqual(calls[2].args[:6], (0.333, 0.17, 0.20, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[3].args[:6], (0.257, 0.17, 0.20, 0.0, 0.0, 0.0))
+            # Joint-space calls: per floor 1 Pregrasp + 2 Post-Retreat WPs = 6 joint moves
+            self.assertEqual(len(joint_targets), 6)
+            # Verify custom gripper open width (0.080m rack, 0.085m post-retreat) & close force (0.40Nm, 0.55Nm)
+            open_calls = [c.kwargs.get("distance_m") for c in mock_driver.open_gripper.call_args_list]
+            self.assertEqual(open_calls, [0.08, 0.085, 0.08, 0.085])
+            force_calls = [c.kwargs.get("force") for c in mock_driver.grasp.call_args_list]
+            self.assertEqual(force_calls, [0.4, 0.55, 0.4, 0.55])
+
+            # Edge Case F: Step Mode + Emergency Stop immediate abort
+            worker.abort_event.clear()
+            self.state.rack_step_event.clear()
+            def _abort_soon():
+                time.sleep(0.08)
+                worker.abort_event.set()
+            t_ab = threading.Thread(target=_abort_soon, daemon=True)
+            t_ab.start()
+            with self.assertRaises(ExecutionAborted):
+                worker._wait_rack_step("Waiting for test E-Stop")
+            t_ab.join(timeout=1.0)
+        finally:
+            self.state.waypoints_cfg_path.write_text(orig_wps_text, encoding="utf-8")
+            self.state.rack_picking = orig_rack
+            self.state.controller = orig_ctrl
+            self.state.grasp_driver = orig_driver
+            self.state.dry_run = orig_dry
+            self.state.robot_enabled = orig_enabled
+            self.state.T_hand_eye = orig_he
+            self.state.rack_marker_detected = orig_marker_det
+            self.state.rack_marker_xyz = orig_marker_xyz
+            self.state.rack_computed_floors = orig_floors_plan
+            self.state.staged_waypoints = orig_staged
+            self.state.gripper_ready_open_m = orig_ready_open_m
+            self.state._rack_force_real_detect = False
+            self.state.active_overlay_mode = "station"
 
 
 if __name__ == "__main__":

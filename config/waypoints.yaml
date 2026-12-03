@@ -16,42 +16,39 @@ waypoints:
     yaw: 1.2
     duration: 3
   fixed_sequence:
-  - x: 0.35
-    y: 0
-    z: 0.28
-    roll: 0
-    pitch: 1
-    yaw: 0
-    duration: 3
-    gripper: null
+  - duration: 4
+    gripper: open
     gripper_force: null
-  - x: 0.32
-    y: -0.074
-    z: 0.25
-    roll: 0
-    pitch: 1.3
-    yaw: 0
-    duration: 3
-    gripper: null
-    gripper_force: null
-  - x: 0.32
-    y: -0.074
-    z: 0.185
-    roll: 0
-    pitch: 1.3
-    yaw: 0
-    duration: 3
+    gripper_open_m: 0.08
+    joints:
+    - 1.20951
+    - -1.26536
+    - -0.30369
+    - -1.07861
+    - 1.28282
+    - 0.02967
+  - duration: 2
     gripper: close
-    gripper_force: 0.6
-  - x: 0.32
-    y: -0.074
-    z: 0.234
-    roll: 0
-    pitch: 1.3
-    yaw: 0
-    duration: 2
-    gripper: null
+    gripper_force: 0.4
+    gripper_open_m: null
+    joints:
+    - 0.88314
+    - -1.41197
+    - -0.43459
+    - -1.0664
+    - 0.9512
+    - -0.00349
+  - duration: 2
+    gripper: open
     gripper_force: null
+    gripper_open_m: 0.08
+    joints:
+    - 1.26013
+    - -1.2706
+    - -0.28798
+    - -1.13795
+    - 1.34041
+    - 0.00349
 motion_parameters:
   fixed_grasp_rpy:
     roll: 0.0
@@ -68,3 +65,58 @@ motion_parameters:
     ready_open_m: 0.055
     close_offset_m: 0.01
     fixed_close_m: 0.03
+rack_picking:
+  marker:
+    dict_id: 20
+    marker_id: 0
+    size_m: 0.02
+    avg_frames: 8
+  scan_ready_pose:
+    x: 0.2741
+    y: 0.0703
+    z: 0.2754
+    roll: 0.0856
+    pitch: -0.0259
+    yaw: -0.0224
+    duration: 4.0
+  approach_rpy:
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+  offsets:
+    dx_pre_m: -0.145
+    dy_m: -0.012
+    slide_x_m: 0.08
+  gripper:
+    open_m: 0.08
+    close_force_nm: 0.8
+  durations:
+    move_to_pregrasp_s: 2.5
+    slide_in_s: 2.0
+    slide_out_s: 1.0
+  seed_joints:
+  - 0.68591
+  - -0.51662
+  - -0.29671
+  - -0.25482
+  - 0.70686
+  - 0.06283
+  floors:
+  - name: Floor 1
+    dz_m: 0.0008
+    enabled: true
+  - name: Floor 2
+    dz_m: -0.025
+    enabled: true
+  post_retreat_waypoints:
+  - duration: 2
+    gripper: null
+    gripper_force: null
+    gripper_open_m: null
+    joints:
+    - 1.34041
+    - -0.65275
+    - -0.17104
+    - -0.33685
+    - 1.33343
+    - 0.2234

@@ -27,6 +27,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import select
 import sys
 import time
@@ -316,21 +317,38 @@ def _resolve_waypoint_pose(
     return x, y, z, roll, pitch, yaw, duration
 
 
-def _handle_waypoint_gripper(grasp_driver: GraspDriver, gripper_cmd: Any) -> None:
+def _handle_waypoint_gripper(
+    grasp_driver: GraspDriver,
+    gripper_cmd: Any,
+    gripper_force: Optional[float] = None,
+    gripper_open_m: Optional[float] = None,
+) -> None:
     if gripper_cmd is None:
         return
     if isinstance(gripper_cmd, (int, float)):
-        dist = float(gripper_cmd)
+        dist = float(np.clip(float(gripper_cmd), 0.0, 0.096))
         print(f"  [Gripper] Move to {dist * 100:.1f}cm")
         grasp_driver.open_gripper(distance_m=dist)
     elif isinstance(gripper_cmd, str):
         cmd = gripper_cmd.strip().lower()
         if cmd == "open":
-            print(f"  [Gripper] Open to {GRIPPER_READY_OPEN_M * 100:.1f}cm")
-            grasp_driver.open_gripper(distance_m=GRIPPER_READY_OPEN_M)
+            open_width = GRIPPER_READY_OPEN_M
+            if gripper_open_m is not None and str(gripper_open_m).strip() != "":
+                try:
+                    val = float(gripper_open_m)
+                    if math.isfinite(val):
+                        open_width = round(float(np.clip(val, 0.0, 0.096)), 4)
+                except (TypeError, ValueError):
+                    pass
+            print(f"  [Gripper] Open to {open_width * 100:.1f}cm")
+            grasp_driver.open_gripper(distance_m=open_width)
         elif cmd == "close":
-            print("  [Gripper] Close to 0.0cm")
-            grasp_driver.open_gripper(distance_m=0.0)
+            if gripper_force is not None and float(gripper_force) > 0.0:
+                print(f"  [Gripper] Close with force={float(gripper_force):.2f} Nm")
+                grasp_driver.grasp(force=float(gripper_force))
+            else:
+                print("  [Gripper] Close (force-controlled)")
+                grasp_driver.grasp()
 
 
 def _is_pure_pause(wp: Any) -> bool:
@@ -536,7 +554,12 @@ def _execute_fixed_path_grasp(
             print(f"[Approach] Approach WP #{i+1} IK failed")
             return False
         _wait_motion(controller, wdur)
-        _handle_waypoint_gripper(grasp_driver, wp_item.get("gripper"))
+        _handle_waypoint_gripper(
+            grasp_driver,
+            wp_item.get("gripper"),
+            gripper_force=wp_item.get("gripper_force") if isinstance(wp_item, dict) else None,
+            gripper_open_m=wp_item.get("gripper_open_m") if isinstance(wp_item, dict) else None,
+        )
 
         if isinstance(wp_item, dict) and wp_item.get("pause"):
             prompt = wp_item.get("prompt") or f"Holding pose steady at Approach WP #{i+1}."
@@ -589,7 +612,12 @@ def _execute_fixed_path_grasp(
             print(f"  [Retreat] Warning: IK failed at Retreat WP #{i+1}, stopping retreat early")
             break
         _wait_motion(controller, wdur)
-        _handle_waypoint_gripper(grasp_driver, wp_item.get("gripper"))
+        _handle_waypoint_gripper(
+            grasp_driver,
+            wp_item.get("gripper"),
+            gripper_force=wp_item.get("gripper_force") if isinstance(wp_item, dict) else None,
+            gripper_open_m=wp_item.get("gripper_open_m") if isinstance(wp_item, dict) else None,
+        )
 
         if isinstance(wp_item, dict) and wp_item.get("pause"):
             prompt = wp_item.get("prompt") or f"Holding pose steady at Retreat WP #{i+1}."

@@ -279,6 +279,12 @@ Optical calibration in this repository is strictly coupled with fixed-focus lens
 - `compute_cartesian_trajectories(q_cmd, q_act, repo_root=None)`: Computes commanded and actual Cartesian paths using Pinocchio.
 - `run_fft_analysis(...)`: Computes Power Spectral Density and FFT frequency peaks to identify mechanical resonances.
 
+#### `utils/benchmark_utils.py`
+- `class BenchmarkRecorder(base_dir, dry_run=False, default_session=None)`:
+  - Thread-safe, atomic (`fsync` + `os.replace`) CSV logger writing per-tube trials (`trials.csv`) and batch summaries (`batches.csv`) under `data/benchmarks/<session>/` with strict `--dry-run` isolation (`dryrun_test`) and automatic valid-batch counter resume across restarts.
+  - Supports free-text custom `area_id` sanitization, reversible `set_batch_excluded(batch_id, excluded)` (decrementing/restoring `area_counts`), `update_batch_outcomes(...)` (per-tube verdicts including `EXCLUDED`), and `undo_last_batch(...)`.
+- `compute_benchmark_metrics(...)` & `generate_benchmark_plots(...)`: Computes 95% Wilson CIs, detection recall, stall-classifier accuracy, and nominal (`SUCCESS`) stage cycle-time stats, rendering presentation PNG charts via headless Matplotlib (`scripts/benchmark_report.py`).
+
 ---
 
 ## 5. Configuration & Waypoints YAML Schemas
@@ -417,6 +423,13 @@ waypoints:
     # 4. Joint Space Waypoint (6-Axis Radian Setpoints)
     - joints: [0.125, -0.650, -0.850, 0.020, 0.450, -0.100]
       duration: 2.5
+
+  fixed_sequence:
+    # Strict Joint-Space POS_VEL sequence (6-DOF radians; executed without runtime IK)
+    - joints: [0.00000, -0.50000, -0.70000, 0.20000, 0.50000, 0.00000]
+      duration: 2.5
+      gripper: open            # null, 'open', or 'close'
+      gripper_force: null      # Closing torque (Nm) when gripper == 'close'
 
 motion_parameters:
   fixed_grasp_rpy:
