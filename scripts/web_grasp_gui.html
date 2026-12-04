@@ -2408,9 +2408,10 @@
               </label>
             </div>
             <div id="rack-status-detail-text" style="font-size:0.78rem; font-family:var(--font-mono); color:var(--text-muted); margin-bottom:10px; background:rgba(0,0,0,0.22); padding:6px 10px; border-radius:4px;">Idle</div>
-            <div style="display:grid; grid-template-columns: 1fr 1fr auto; gap:8px;">
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap:8px;">
               <button type="button" id="btn-start-rack" class="btn-main btn-primary" style="padding:10px; font-weight:700;" onclick="startRackExecution()">START RACK PICKING</button>
               <button type="button" id="btn-step-rack" class="btn-main" style="display:none; padding:10px; background:rgba(245,158,11,0.18); color:#fbbf24; border-color:#f59e0b; font-weight:700;" onclick="stepRackExecution()">NEXT STEP</button>
+              <button type="button" id="btn-rack-safe-home" class="btn-main btn-home" style="padding:10px 14px; font-weight:700;" onclick="safeHome()" title="Release gripper and return smoothly to Safe Home (joint zero) pose">Safe Home</button>
               <button type="button" class="btn-main btn-danger" style="padding:10px 14px; font-weight:700;" onclick="emergencyStop()">E-STOP</button>
             </div>
           </div>
@@ -3616,7 +3617,7 @@
         if (rackMarkerText && Array.isArray(data.rack_marker_xyz) && data.rack_marker_xyz.length === 3) {
           rackMarkerText.innerText = `Marker Base XYZ: (${Number(data.rack_marker_xyz[0]).toFixed(4)}, ${Number(data.rack_marker_xyz[1]).toFixed(4)}, ${Number(data.rack_marker_xyz[2]).toFixed(4)} m)`;
         }
-        if (rackDetailEl && data.status_detail && (data.status_detail.startsWith('Rack Pick') || data.status_detail.startsWith('Emergency Stop') || data.status_detail.includes('(1/4)') || data.status_detail.includes('(2/4)') || data.status_detail.includes('(3/4)') || data.status_detail.includes('(4/4)'))) {
+        if (rackDetailEl && data.status_detail && (data.status_detail.startsWith('Rack Pick') || data.status_detail.startsWith('Emergency Stop') || data.status_detail.includes('Safe Hom') || /\(\d+\/[45]\)/.test(data.status_detail))) {
           rackDetailEl.innerText = data.status_detail;
         }
         if (rackBadgeEl) {

@@ -39,7 +39,7 @@ robot:
       angle_open: 5.4
       counterclockwise: true
       tau_max: 1.5
-      close_torque: 0.6
+      close_torque: 0.5
       default_force: 0.3
     rs:
       angle_open: 5.0
@@ -54,94 +54,89 @@ robot:
     roll: 0.0
     pitch: 0.7
     duration: 3.0
-  # Smooth Calibrated Gravity Compensation (shared by Web GUI Teach Mode,
-  # collect_handeye_eih.py --manual, and waypoint_teach_playback.py).
-  # Basic tuning (payload_mass_kg, enabled_velocity_lock, tau_scale) can also
-  # be edited live in Web GUI -> Settings -> Robot & Camera Config.
-  # Full operator guide: docs/WEB_GUI_USER_GUIDE.md (Gravity Compensation section).
   gravity_compensation:
-    enabled_velocity_lock: true     # true: auto-lock pose when stopped (LOCKED <-> GUIDING); false: pure float
-    dynamics_profile: b601_dm_cad   # 'b601_dm_cad' (calibrated link masses, prevents J4 lift) or 'urdf'
-    payload_mass_kg: 0.05           # Wrist camera + mount mass at end_link in kg (0.05 = 50 g; increase if wrist droops)
-    payload_com_m:                  # Camera + mount center-of-mass offset [x, y, z] in end_link frame (meters)
+    enabled_velocity_lock: true
+    dynamics_profile: b601_dm_cad
+    payload_mass_kg: 0.05
+    payload_com_m:
     - -0.04
     - 0.0
     - 0.04
-    tau_scale:                      # Per-joint gravity torque multipliers [J1..J6]; >1 lifts more, <1 reduces lift
+    tau_scale:
     - 1.0
     - 2.15
     - 2.15
-    - 2.00
+    - 2.0
     - 1.15
     - 1.0
-    tau_limits_nm:                  # Hard per-joint output torque safety clamps [J1..J6] in N*m
+    tau_limits_nm:
     - 15.0
     - 15.0
     - 15.0
     - 3.5
     - 3.5
     - 3.5
-    hold_kp:                        # Stiff MIT startup/homing position gains [J1..J6]
+    hold_kp:
     - 60.0
     - 60.0
     - 60.0
     - 18.0
     - 18.0
     - 18.0
-    hold_kd:                        # Stiff MIT startup/homing velocity damping [J1..J6]
+    hold_kd:
     - 4.0
     - 4.0
     - 4.0
     - 2.0
     - 2.0
     - 2.0
-    lock_kp:                        # Holding stiffness [J1..J6] while LOCKED (stationary after release)
+    lock_kp:
     - 25.0
     - 50.0
     - 50.0
     - 20.0
     - 12.0
     - 12.0
-    lock_kd:                        # Holding damping [J1..J6] while LOCKED
+    lock_kd:
     - 3.5
     - 4.5
     - 4.5
     - 1.2
     - 1.0
     - 1.0
-    follow_kp:                      # Light compliant spring stiffness [J1..J6] while GUIDING by hand
+    follow_kp:
     - 5.0
     - 15.0
     - 15.0
     - 8.0
     - 2.0
     - 2.0
-    follow_kd:                      # Viscous hand-guiding damping [J1..J6] while GUIDING
+    follow_kd:
     - 3.0
     - 4.0
     - 4.0
     - 1.5
     - 1.2
     - 1.2
-    ki:                             # Anti-windup integral gains [J1..J6] while LOCKED to eliminate steady-state sag
+    ki:
     - 2.0
     - 3.5
     - 4.5
     - 2.0
     - 1.0
     - 1.0
-    integral_limit_nm: 1.0          # Max integral torque accumulation per joint (N*m)
-    transition_duration_s: 0.5      # Startup smoothstep fade duration from stiff hold to gravity comp (s)
-    mode_blend_duration_s: 0.40     # Smooth blend duration when switching between LOCKED and GUIDING (s)
-    vel_filter_tau_s: 0.03          # Low-pass filter time constant for velocity estimation (s)
-    linear_release_thresh_mps: 0.05 # End-effector linear speed threshold (m/s) to unlock LOCKED -> GUIDING
-    angular_release_thresh_rps: 0.08 # End-effector angular speed threshold (rad/s) to unlock LOCKED -> GUIDING
-    joint_release_thresh_rps: 0.30  # Joint speed threshold (rad/s) to unlock LOCKED -> GUIDING
-    linear_lock_thresh_mps: 0.015   # End-effector linear speed below which arm can re-lock (m/s)
-    angular_lock_thresh_rps: 0.05   # End-effector angular speed below which arm can re-lock (rad/s)
-    joint_lock_thresh_rps: 0.12     # Joint speed below which arm can re-lock (rad/s)
-    lock_settle_duration_s: 0.25    # Time arm must stay below lock thresholds before locking pose (s)
-    soft_limit_margin_rad: 0.05     # Repulsive soft-wall margin before URDF joint limits (rad)
+    integral_limit_nm: 1.0
+    transition_duration_s: 0.5
+    mode_blend_duration_s: 0.4
+    vel_filter_tau_s: 0.03
+    linear_release_thresh_mps: 0.05
+    angular_release_thresh_rps: 0.08
+    joint_release_thresh_rps: 0.3
+    linear_lock_thresh_mps: 0.015
+    angular_lock_thresh_rps: 0.05
+    joint_lock_thresh_rps: 0.12
+    lock_settle_duration_s: 0.25
+    soft_limit_margin_rad: 0.05
 yolo:
   model_name: best_with_green_rack.pt
   device: '0'

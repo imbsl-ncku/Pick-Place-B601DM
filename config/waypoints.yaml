@@ -85,33 +85,36 @@ rack_picking:
     yaw: 0.0
   offsets:
     dx_pre_m: -0.145
-    dy_m: -0.012
+    dy_m: -0.011
     slide_x_m: 0.08
-    lift_z_m: 0.0115
+    lift_z_m: 0.0117
   gripper:
-    open_m: 0.08
-    close_force_nm: 0.5
+    open_m: 0.07
+    close_force_nm: 0.3
   durations:
     move_to_pregrasp_s: 3.0
-    slide_in_s: 2.0
-    lift_z_s: 0.5
+    slide_in_s: 1.5
+    lift_z_s: 0.4
     slide_out_s: 1.2
   seed_joints:
-  - 0.68591
-  - -0.51662
-  - -0.29671
-  - -0.25482
-  - 0.7086
-  - 0.06283
+  - 0.45379
+  - -1.25838
+  - -0.19722
+  - -1.21824
+  - 0.49567
+  - -0.0192
   floors:
   - name: Floor 1
-    dz_m: 0.003
+    dz_m: 0.001
     enabled: true
   - name: Floor 2
-    dz_m: -0.025
+    dz_m: -0.032
     enabled: true
   - name: Floor 3
-    dz_m: -0.056
+    dz_m: -0.057
+    enabled: true
+  - name: Floor 4
+    dz_m: -0.087
     enabled: true
   post_retreat_waypoints:
   - duration: 1.5

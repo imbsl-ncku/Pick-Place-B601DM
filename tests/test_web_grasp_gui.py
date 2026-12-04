@@ -2666,6 +2666,8 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             'id="rack-floors-list"',
             'id="rack-post-retreat-list"',
             'id="btn-export-teach-rack"',
+            'id="btn-rack-safe-home"',
+            'id="btn-rack-safe-home" class="btn-main btn-home" style="padding:10px 14px; font-weight:700;" onclick="safeHome()"',
         ):
             self.assertIn(marker, html)
 
