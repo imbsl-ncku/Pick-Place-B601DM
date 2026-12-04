@@ -2661,6 +2661,8 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             'id="tab-rack-picking"',
             'id="rack-dx-pre"',
             'id="rack-slide-x"',
+            'id="rack-lift-z"',
+            'id="rack-dur-lift"',
             'id="rack-floors-list"',
             'id="rack-post-retreat-list"',
             'id="btn-export-teach-rack"',
@@ -2695,12 +2697,15 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.assertEqual(defs["marker"]["dict_id"], 20)
             self.assertEqual(defs["marker"]["marker_id"], 0)
             self.assertEqual(defs["marker"]["size_m"], 0.020)
+            self.assertEqual(defs["offsets"]["lift_z_m"], 0.005)
+            self.assertEqual(defs["durations"]["lift_z_s"], 0.8)
             self.assertEqual(defs["approach_rpy"], {"roll": 0.0, "pitch": 0.0, "yaw": 0.0})
 
             san = _sanitize_rack_picking_config({
                 "marker": {"dict_id": "bad", "marker_id": -5, "size_m": 9.9, "avg_frames": 999},
                 "gripper": {"open_m": 0.5, "close_force_nm": 99.0},
-                "offsets": {"dx_pre_m": float("nan"), "dy_m": 0.01, "slide_x_m": 0.9},
+                "offsets": {"dx_pre_m": float("nan"), "dy_m": 0.01, "slide_x_m": 0.9, "lift_z_m": -0.02},
+                "durations": {"lift_z_s": 0.05},
                 "floors": [{"name": "F1", "dz_m": float("nan"), "enabled": True}],
             }, cfg=self.state.cfg)
             self.assertEqual(san["marker"]["marker_id"], 0)
@@ -2709,20 +2714,39 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.assertEqual(san["gripper"]["open_m"], 0.096)
             self.assertEqual(san["gripper"]["close_force_nm"], 2.0)
             self.assertEqual(san["offsets"]["slide_x_m"], 0.25)
+            self.assertEqual(san["offsets"]["lift_z_m"], 0.0)
+            self.assertEqual(san["durations"]["lift_z_s"], 0.2)
+            san_max = _sanitize_rack_picking_config({
+                "offsets": {"lift_z_m": 0.25},
+                "durations": {"lift_z_s": float("nan")},
+            }, cfg=self.state.cfg)
+            self.assertEqual(san_max["offsets"]["lift_z_m"], 0.080)
+            self.assertEqual(san_max["durations"]["lift_z_s"], 0.8)
             self.assertTrue(math.isfinite(san["offsets"]["dx_pre_m"]))
             self.assertTrue(math.isfinite(san["floors"][0]["dz_m"]))
 
             # Legacy waypoints.yaml without rack_picking loads cleanly and keeps Visual Grasping ready_open_m
             wps_doc = yaml.safe_load(orig_wps_text) or {}
+            # Verify legacy rack_picking without lift_z_m keeps existing calibrated keys intact
+            if isinstance(wps_doc.get("rack_picking"), dict):
+                legacy_rack = copy.deepcopy(wps_doc["rack_picking"])
+                legacy_rack.get("offsets", {}).pop("lift_z_m", None)
+                legacy_rack.get("durations", {}).pop("lift_z_s", None)
+                migrated_rack = _sanitize_rack_picking_config(legacy_rack, cfg=self.state.cfg)
+                self.assertEqual(migrated_rack["offsets"]["lift_z_m"], 0.005)
+                self.assertEqual(migrated_rack["durations"]["lift_z_s"], 0.8)
+                self.assertEqual(migrated_rack["scan_ready_pose"], legacy_rack["scan_ready_pose"])
+                self.assertEqual(migrated_rack["floors"], legacy_rack["floors"])
+                self.assertEqual(migrated_rack["seed_joints"], legacy_rack["seed_joints"])
             wps_doc.pop("rack_picking", None)
             self.state.waypoints_cfg_path.write_text(yaml.safe_dump(wps_doc, sort_keys=False), encoding="utf-8")
             self.state.reload_waypoints_from_disk()
             self.assertEqual(self.state.rack_picking["marker"]["size_m"], 0.020)
             self.assertAlmostEqual(self.state.gripper_ready_open_m, orig_ready_open_m, places=4)
 
-            # 2. Pre-flight IK & geometry checks (Pregrasp == Retreat; Grasp == Pregrasp + slide_x; Z/J4 failure caught)
+            # 2. Pre-flight IK & geometry checks (Grasp == Pregrasp + slide_x; Lift == Grasp + lift_z_m; Retreat == Pregrasp + lift_z_m)
             good_cfg = _sanitize_rack_picking_config({
-                "offsets": {"dx_pre_m": -0.076, "dy_m": 0.0, "slide_x_m": 0.076},
+                "offsets": {"dx_pre_m": -0.076, "dy_m": 0.0, "slide_x_m": 0.076, "lift_z_m": 0.008},
                 "approach_rpy": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0},
                 "seed_joints": [round(float(np.radians(v)), 5) for v in (48.6, -73.0, -26.1, -46.9, 48.6, 0.0)],
                 "floors": [
@@ -2734,16 +2758,32 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             plan_ok = _compute_rack_floor_plan([0.333, 0.170, 0.270], good_cfg)
             self.assertTrue(plan_ok["all_selected_valid"])
             self.assertEqual(plan_ok["selected_count"], 2)
+            self.assertEqual(plan_ok["lift_z_m"], 0.008)
             for fl in plan_ok["floors"][:2]:
                 self.assertTrue(fl["valid"], fl.get("error"))
-                self.assertEqual(fl["pregrasp_pose"], fl["retreat_pose"])
                 self.assertAlmostEqual(fl["grasp_pose"]["x"], fl["pregrasp_pose"]["x"] + 0.076, places=4)
                 self.assertEqual(fl["grasp_pose"]["y"], fl["pregrasp_pose"]["y"])
                 self.assertEqual(fl["grasp_pose"]["z"], fl["pregrasp_pose"]["z"])
-                self.assertEqual(fl["grasp_pose"]["roll"], 0.0)
-                self.assertEqual(fl["grasp_pose"]["pitch"], 0.0)
-                self.assertEqual(fl["grasp_pose"]["yaw"], 0.0)
+                self.assertEqual(fl["lift_pose"]["x"], fl["grasp_pose"]["x"])
+                self.assertEqual(fl["lift_pose"]["y"], fl["grasp_pose"]["y"])
+                self.assertAlmostEqual(fl["lift_pose"]["z"], fl["pregrasp_pose"]["z"] + 0.008, places=4)
+                self.assertEqual(fl["retreat_pose"]["x"], fl["pregrasp_pose"]["x"])
+                self.assertEqual(fl["retreat_pose"]["y"], fl["pregrasp_pose"]["y"])
+                self.assertEqual(fl["retreat_pose"]["z"], fl["lift_pose"]["z"])
+                self.assertEqual(len(fl["q_lift"]), 6)
+                self.assertEqual(len(fl["q_retreat"]), 6)
+                for pkey in ("grasp_pose", "lift_pose", "retreat_pose"):
+                    self.assertEqual(fl[pkey]["roll"], 0.0)
+                    self.assertEqual(fl[pkey]["pitch"], 0.0)
+                    self.assertEqual(fl[pkey]["yaw"], 0.0)
             self.assertFalse(plan_ok["floors"][2]["valid"])  # Z < 0.010 flagged cleanly even though unchecked
+
+            zero_lift_cfg = copy.deepcopy(good_cfg)
+            zero_lift_cfg["offsets"]["lift_z_m"] = 0.0
+            plan_zero = _compute_rack_floor_plan([0.333, 0.170, 0.270], zero_lift_cfg)
+            self.assertTrue(plan_zero["all_selected_valid"])
+            self.assertEqual(plan_zero["floors"][0]["lift_pose"], plan_zero["floors"][0]["grasp_pose"])
+            self.assertEqual(plan_zero["floors"][0]["retreat_pose"], plan_zero["floors"][0]["pregrasp_pose"])
 
             # 3. API GET, POST update, preview_plan, compute_offsets_from_live_pose, and Teach export
             self.state.rack_marker_xyz = [0.333, 0.170, 0.270]
@@ -2865,7 +2905,7 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             mock_driver.grasp.assert_not_called()
             self.assertIn("failed", self.state.status_detail.lower())
 
-            # Full nominal Option B execution across 2 enabled floors + 2 Post-Retreat WPs
+            # Full nominal Option B execution across 2 enabled floors (lift_z_m=0.008) + 2 Post-Retreat WPs
             mock_ctrl.move_to_traj.side_effect = None
             mock_ctrl.move_to_traj.return_value = True
             mock_ctrl.move_to_traj.reset_mock()
@@ -2881,15 +2921,17 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
                  patch("scripts.web_grasp_gui._wait_motion", return_value=None):
                 worker._execute_rack_picking({"mode": "all", "scan_first": False})
 
-            # 2 floors * (Grasp + Retreat) + 1 final return to Scan Ready Pose = 5 move_to_traj calls
-            self.assertEqual(mock_ctrl.move_to_traj.call_count, 5)
+            # 2 floors * (Grasp + Lift + Retreat) + 1 final return to Scan Ready Pose = 7 move_to_traj calls
+            self.assertEqual(mock_ctrl.move_to_traj.call_count, 7)
             calls = mock_ctrl.move_to_traj.call_args_list
-            # Floor 1 Grasp (+X) and Retreat (-X)
+            # Floor 1 Grasp (+X), Lift (+Z +8mm), Retreat (-X at lifted Z)
             self.assertEqual(calls[0].args[:6], (0.333, 0.17, 0.23, 0.0, 0.0, 0.0))
-            self.assertEqual(calls[1].args[:6], (0.257, 0.17, 0.23, 0.0, 0.0, 0.0))
-            # Floor 2 Grasp (+X) and Retreat (-X)
-            self.assertEqual(calls[2].args[:6], (0.333, 0.17, 0.20, 0.0, 0.0, 0.0))
-            self.assertEqual(calls[3].args[:6], (0.257, 0.17, 0.20, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[1].args[:6], (0.333, 0.17, 0.238, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[2].args[:6], (0.257, 0.17, 0.238, 0.0, 0.0, 0.0))
+            # Floor 2 Grasp (+X), Lift (+Z +8mm), Retreat (-X at lifted Z)
+            self.assertEqual(calls[3].args[:6], (0.333, 0.17, 0.20, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[4].args[:6], (0.333, 0.17, 0.208, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[5].args[:6], (0.257, 0.17, 0.208, 0.0, 0.0, 0.0))
             # Joint-space calls: per floor 1 Pregrasp + 2 Post-Retreat WPs = 6 joint moves
             self.assertEqual(len(joint_targets), 6)
             # Verify custom gripper open width (0.080m rack, 0.085m post-retreat) & close force (0.40Nm, 0.55Nm)
@@ -2897,6 +2939,44 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.assertEqual(open_calls, [0.08, 0.085, 0.08, 0.085])
             force_calls = [c.kwargs.get("force") for c in mock_driver.grasp.call_args_list]
             self.assertEqual(force_calls, [0.4, 0.55, 0.4, 0.55])
+
+            # Zero lift_z_m == 0.0 skips Lift move cleanly (2 * (Grasp + Retreat) + Scan Ready = 5 calls)
+            mock_ctrl.move_to_traj.reset_mock()
+            self.state.rack_picking["offsets"]["lift_z_m"] = 0.0
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", side_effect=_fake_mj), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_rack_picking({"mode": "all", "scan_first": False})
+            self.assertEqual(mock_ctrl.move_to_traj.call_count, 5)
+            zcalls = mock_ctrl.move_to_traj.call_args_list
+            self.assertEqual(zcalls[0].args[:6], (0.333, 0.17, 0.23, 0.0, 0.0, 0.0))
+            self.assertEqual(zcalls[1].args[:6], (0.257, 0.17, 0.23, 0.0, 0.0, 0.0))
+            self.state.rack_picking["offsets"]["lift_z_m"] = 0.008
+
+            # Edge Case E2: Failed move_to_traj during Lift halts safely BEFORE Retreat
+            mock_ctrl.move_to_traj.reset_mock()
+            mock_ctrl.move_to_traj.side_effect = [True, False]
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_rack_picking({"mode": "all", "scan_first": False, "floor_indices": [0]})
+            self.assertEqual(mock_ctrl.move_to_traj.call_count, 2)  # Grasp ok, Lift failed, Retreat never called
+            self.assertIn("failed", self.state.status_detail.lower())
+            mock_ctrl.move_to_traj.side_effect = None
+            mock_ctrl.move_to_traj.return_value = True
+
+            # Edge Case E3: Step Mode with lift_z_m > 0 visits all 5 sub-phases (1/5..5/5)
+            step_prompts: list[str] = []
+            def _capture_step(prompt_msg):
+                step_prompts.append(prompt_msg)
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None), \
+                 patch.object(worker, "_wait_rack_step", side_effect=_capture_step):
+                worker._execute_rack_picking({"mode": "step", "scan_first": False, "floor_indices": [0]})
+            self.assertEqual(len(step_prompts), 6)  # 1/5 Pre, 2/5 Grasp, 3/5 Lift, 4/5 Retreat, 5/5 PrWP#1, 5/5 PrWP#2
+            self.assertIn("(1/5)", step_prompts[0])
+            self.assertIn("(2/5)", step_prompts[1])
+            self.assertIn("(3/5)", step_prompts[2])
+            self.assertIn("(4/5)", step_prompts[3])
+            self.assertIn("(5/5)", step_prompts[4])
 
             # Edge Case F: Step Mode + Emergency Stop immediate abort
             worker.abort_event.clear()

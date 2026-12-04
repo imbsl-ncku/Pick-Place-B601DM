@@ -657,6 +657,7 @@ def _default_rack_picking_config(cfg: Optional[dict[str, Any]] = None) -> dict[s
             "dx_pre_m": -0.080,
             "dy_m": 0.000,
             "slide_x_m": 0.080,
+            "lift_z_m": 0.005,
         },
         "gripper": {
             "open_m": 0.080,
@@ -665,6 +666,7 @@ def _default_rack_picking_config(cfg: Optional[dict[str, Any]] = None) -> dict[s
         "durations": {
             "move_to_pregrasp_s": 2.5,
             "slide_in_s": 1.8,
+            "lift_z_s": 0.8,
             "slide_out_s": 1.8,
         },
         "seed_joints": [0.8482, -1.2741, -0.4555, -0.8186, 0.8482, 0.0],
@@ -730,6 +732,7 @@ def _sanitize_rack_picking_config(raw: Any, cfg: Optional[dict[str, Any]] = None
         "dx_pre_m": _clamp_finite_float(off_raw.get("dx_pre_m"), off_def["dx_pre_m"], -0.5, 0.5, 4),
         "dy_m": _clamp_finite_float(off_raw.get("dy_m"), off_def["dy_m"], -0.5, 0.5, 4),
         "slide_x_m": _clamp_finite_float(off_raw.get("slide_x_m"), off_def["slide_x_m"], -0.25, 0.25, 4),
+        "lift_z_m": _clamp_finite_float(off_raw.get("lift_z_m"), off_def["lift_z_m"], 0.0, 0.080, 4),
     }
 
     grp_raw = raw.get("gripper") if isinstance(raw.get("gripper"), dict) else {}
@@ -744,6 +747,7 @@ def _sanitize_rack_picking_config(raw: Any, cfg: Optional[dict[str, Any]] = None
     base["durations"] = {
         "move_to_pregrasp_s": _clamp_finite_float(dur_raw.get("move_to_pregrasp_s"), dur_def["move_to_pregrasp_s"], 0.2, 20.0, 2),
         "slide_in_s": _clamp_finite_float(dur_raw.get("slide_in_s"), dur_def["slide_in_s"], 0.2, 20.0, 2),
+        "lift_z_s": _clamp_finite_float(dur_raw.get("lift_z_s"), dur_def["lift_z_s"], 0.2, 30.0, 2),
         "slide_out_s": _clamp_finite_float(dur_raw.get("slide_out_s"), dur_def["slide_out_s"], 0.2, 20.0, 2),
     }
 
@@ -782,7 +786,7 @@ def _compute_rack_floor_plan(
     ctrl: Any = None,
     floor_indices: Optional[list[int]] = None,
 ) -> dict[str, Any]:
-    """Compute Option B Pregrasp/Grasp(+X)/Retreat poses and chained Seeded IK validation per floor."""
+    """Compute Option B Pregrasp/Grasp(+X)/Lift(+Z)/Retreat(-X) poses and chained Seeded IK validation per floor."""
     if not isinstance(marker_xyz, (list, tuple, np.ndarray)) or len(marker_xyz) != 3:
         raise ValueError("Valid 3D AprilTag position [x, y, z] is required.")
     xm, ym, zm = [float(v) for v in marker_xyz]
@@ -793,6 +797,7 @@ def _compute_rack_floor_plan(
     dx_pre = float(offsets.get("dx_pre_m", -0.080))
     dy_off = float(offsets.get("dy_m", 0.0))
     slide_x = float(offsets.get("slide_x_m", 0.080))
+    lift_z = max(0.0, float(offsets.get("lift_z_m", 0.005)))
 
     rpy = rack_cfg.get("approach_rpy", {})
     r_app = round(float(rpy.get("roll", 0.0)), 4)
@@ -809,6 +814,18 @@ def _compute_rack_floor_plan(
     all_selected_valid = True
     selected_count = 0
 
+    def _solve_step_ik(step_label: str, pose: dict[str, float], q_ref: np.ndarray) -> np.ndarray:
+        q_step = np.asarray(_pose_to_seeded_joints(pose, q_seed=q_ref, ctrl=ctrl), dtype=np.float64)
+        fk_step = _compute_joint_fk_info(q_step, ctrl=ctrl)
+        if not fk_step["limits_ok"]:
+            raise ValueError(f"{step_label}: " + "; ".join(fk_step["limit_errors"]))
+        if not fk_step["z_safe"]:
+            raise ValueError(f"{step_label} FK Z={fk_step['cartesian']['z']:.3f}m below table limit (0.010m).")
+        step_jump = float(np.max(np.abs(q_step - q_ref)))
+        if step_jump > 0.8:
+            raise ValueError(f"{step_label} jump {step_jump:.2f} rad exceeds branch-continuity limit.")
+        return q_step
+
     for idx, fl in enumerate(floors):
         name = str(fl.get("name") or f"Floor {idx + 1}")
         dz_m = float(fl.get("dz_m", 0.0))
@@ -818,20 +835,24 @@ def _compute_rack_floor_plan(
         x_pre = round(xm + dx_pre, 4)
         y_pre = round(ym + dy_off, 4)
         z_k = round(zm + dz_m, 4)
+        z_lift = round(z_k + lift_z, 4)
         x_grasp = round(x_pre + slide_x, 4)
 
         pre_pose = {"x": x_pre, "y": y_pre, "z": z_k, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
         grasp_pose = {"x": x_grasp, "y": y_pre, "z": z_k, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
-        retreat_pose = dict(pre_pose)
+        lift_pose = {"x": x_grasp, "y": y_pre, "z": z_lift, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
+        retreat_pose = {"x": x_pre, "y": y_pre, "z": z_lift, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
 
         entry: dict[str, Any] = {
             "index": idx,
             "name": name,
             "dz_m": round(dz_m, 4),
+            "lift_z_m": round(lift_z, 4),
             "enabled": enabled,
             "selected": selected,
             "pregrasp_pose": pre_pose,
             "grasp_pose": grasp_pose,
+            "lift_pose": lift_pose,
             "retreat_pose": retreat_pose,
             "valid": False,
             "error": None,
@@ -859,21 +880,22 @@ def _compute_rack_floor_plan(
                 if floor_jump > 1.2:
                     raise ValueError(f"Floor jump {floor_jump:.2f} rad exceeds continuity limit (branch flip guard).")
 
-            q_grasp = np.asarray(_pose_to_seeded_joints(grasp_pose, q_seed=q_pre, ctrl=ctrl), dtype=np.float64)
-            fk_grasp = _compute_joint_fk_info(q_grasp, ctrl=ctrl)
-            if not fk_grasp["limits_ok"]:
-                raise ValueError("Grasp: " + "; ".join(fk_grasp["limit_errors"]))
-            if not fk_grasp["z_safe"]:
-                raise ValueError(f"Grasp FK Z={fk_grasp['cartesian']['z']:.3f}m below table limit (0.010m).")
-
-            slide_jump = float(np.max(np.abs(q_grasp - q_pre)))
-            if slide_jump > 0.8:
-                raise ValueError(f"Grasp slide jump {slide_jump:.2f} rad exceeds branch-continuity limit.")
+            q_grasp = _solve_step_ik("Grasp slide", grasp_pose, q_pre)
+            if lift_z > 1e-6:
+                q_lift = _solve_step_ik("Lift", lift_pose, q_grasp)
+                q_retreat = _solve_step_ik("Retreat", retreat_pose, q_lift)
+            else:
+                q_lift = q_grasp
+                q_retreat = q_pre
 
             entry["q_pre"] = [round(float(v), 5) for v in q_pre]
             entry["q_pre_deg"] = [round(float(np.degrees(v)), 1) for v in q_pre]
             entry["q_grasp"] = [round(float(v), 5) for v in q_grasp]
             entry["q_grasp_deg"] = [round(float(np.degrees(v)), 1) for v in q_grasp]
+            entry["q_lift"] = [round(float(v), 5) for v in q_lift]
+            entry["q_lift_deg"] = [round(float(np.degrees(v)), 1) for v in q_lift]
+            entry["q_retreat"] = [round(float(v), 5) for v in q_retreat]
+            entry["q_retreat_deg"] = [round(float(np.degrees(v)), 1) for v in q_retreat]
             entry["valid"] = True
             chain_seed = q_pre.copy()
             prev_q_pre = q_pre.copy()
@@ -890,6 +912,7 @@ def _compute_rack_floor_plan(
 
     return {
         "marker_xyz": [round(xm, 4), round(ym, 4), round(zm, 4)],
+        "lift_z_m": round(lift_z, 4),
         "all_selected_valid": all_selected_valid,
         "selected_count": selected_count,
         "floors": results,
@@ -1938,24 +1961,35 @@ class VisionWorker(threading.Thread):
                         except Exception:
                             pass
 
-                        # Project configured floor Pregrasp/Grasp points into camera view
+                        # Project configured floor Pregrasp/Grasp/Lift/Retreat points into camera view
                         off = rack_cfg.get("offsets", {})
                         dx_pre = float(off.get("dx_pre_m", -0.080))
                         dy_off = float(off.get("dy_m", 0.0))
                         slide_x = float(off.get("slide_x_m", 0.080))
+                        lift_z = max(0.0, float(off.get("lift_z_m", 0.005)))
                         for f_idx, fl in enumerate(rack_cfg.get("floors", [])):
                             if not fl.get("enabled", True):
                                 continue
                             zk = p_m[2] + float(fl.get("dz_m", 0.0))
                             uv_pre = _project_point_to_pixel([p_m[0] + dx_pre, p_m[1] + dy_off, zk], T_cam2base, K)
                             uv_grasp = _project_point_to_pixel([p_m[0] + dx_pre + slide_x, p_m[1] + dy_off, zk], T_cam2base, K)
+                            uv_lift = _project_point_to_pixel([p_m[0] + dx_pre + slide_x, p_m[1] + dy_off, zk + lift_z], T_cam2base, K) if lift_z > 1e-6 else None
+                            uv_ret = _project_point_to_pixel([p_m[0] + dx_pre, p_m[1] + dy_off, zk + lift_z], T_cam2base, K) if lift_z > 1e-6 else None
+                            if uv_pre is not None and uv_grasp is not None:
+                                cv2.line(display, uv_pre, uv_grasp, (0, 220, 255), 1, cv2.LINE_AA)
+                            if uv_grasp is not None and uv_lift is not None:
+                                cv2.line(display, uv_grasp, uv_lift, (0, 185, 255), 1, cv2.LINE_AA)
+                            if uv_lift is not None and uv_ret is not None:
+                                cv2.line(display, uv_lift, uv_ret, (255, 100, 220), 1, cv2.LINE_AA)
                             if uv_pre is not None:
                                 cv2.circle(display, uv_pre, 5, (255, 220, 0), -1)
                             if uv_grasp is not None:
                                 cv2.circle(display, uv_grasp, 5, (0, 255, 120), -1)
                                 cv2.putText(display, f"F{f_idx + 1}", (uv_grasp[0] + 6, uv_grasp[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 120), 1, cv2.LINE_AA)
-                            if uv_pre is not None and uv_grasp is not None:
-                                cv2.line(display, uv_pre, uv_grasp, (0, 220, 255), 1, cv2.LINE_AA)
+                            if uv_lift is not None:
+                                cv2.circle(display, uv_lift, 4, (0, 185, 255), -1)
+                            if uv_ret is not None:
+                                cv2.circle(display, uv_ret, 4, (255, 100, 220), -1)
 
                         status_label = f"APRILTAG #{m_id} ({round(m_size * 1000):.0f}mm) | Base: ({marker_xyz[0]:+.3f}, {marker_xyz[1]:+.3f}, {marker_xyz[2]:+.3f})"
                         banner_color = (0, 210, 90)
@@ -3677,17 +3711,25 @@ class RobotWorker(threading.Thread):
                 pr_idx = bad_pr["index"] if bad_pr else 1
                 raise ValueError(f"Post-Retreat WP #{pr_idx} invalid: {pr_err}")
 
+            off = rack_cfg.get("offsets", {})
+            lift_z = max(0.0, float(off.get("lift_z_m", 0.005)))
+            has_lift = lift_z > 1e-6
+            n_steps = 5 if has_lift else 4
+            ret_step = 4 if has_lift else 3
+            pr_step = 5 if has_lift else 4
+
             grp = rack_cfg.get("gripper", {})
             open_m = float(grp.get("open_m", 0.080))
             close_force_nm = float(grp.get("close_force_nm", 0.40))
             dur = rack_cfg.get("durations", {})
             t_to_pre = float(dur.get("move_to_pregrasp_s", 2.5))
             t_in = float(dur.get("slide_in_s", 1.8))
+            t_lift = float(dur.get("lift_z_s", 0.8))
             t_out = float(dur.get("slide_out_s", 1.8))
 
             self.state.log(
                 f"[RACK PICK] Starting Option B execution ({mode.upper()}) for {len(selected_floors)} floor(s), "
-                f"open={round(open_m * 1000)}mm, force={close_force_nm:.2f}Nm..."
+                f"open={round(open_m * 1000)}mm, force={close_force_nm:.2f}Nm, lift={round(lift_z * 1000)}mm..."
             )
 
             for fl in selected_floors:
@@ -3697,13 +3739,14 @@ class RobotWorker(threading.Thread):
                 fname = fl["name"]
                 pre = fl["pregrasp_pose"]
                 gr = fl["grasp_pose"]
+                lift = fl.get("lift_pose") or gr
                 ret = fl["retreat_pose"]
                 q_pre = np.asarray(fl["q_pre"], dtype=np.float64)
 
                 # Step A: Joint-space move outside rack -> Pregrasp + Open gripper
                 if is_step:
                     self._wait_rack_step(
-                        f"{fname} (1/4): Next Step -> Joint Move to Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f}) & Open {round(open_m * 1000)}mm"
+                        f"{fname} (1/{n_steps}): Next Step -> Joint Move to Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f}) & Open {round(open_m * 1000)}mm"
                     )
                 with self.state.lock:
                     self.state.status = "executing"
@@ -3723,7 +3766,7 @@ class RobotWorker(threading.Thread):
                 # Step B: Straight-line Cartesian +X slide into shelf -> Grasp + Close at force
                 if is_step:
                     self._wait_rack_step(
-                        f"{fname} (2/4): Next Step -> Cartesian +X Slide to Grasp ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f}) & Close {close_force_nm:.2f}Nm"
+                        f"{fname} (2/{n_steps}): Next Step -> Cartesian +X Slide to Grasp ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f}) & Close {close_force_nm:.2f}Nm"
                     )
                 with self.state.lock:
                     self.state.status = "executing"
@@ -3744,10 +3787,33 @@ class RobotWorker(threading.Thread):
                         raise ExecutionAborted("Emergency stop requested at Grasp.")
                     _handle_waypoint_gripper(driver, "close", dry_run=dry, gripper_force=close_force_nm)
 
-                # Step C: Straight-line Cartesian -X slide out -> Retreat (= Pregrasp)
+                # Step C: Straight-line Cartesian +Z lift to clear shelf lip (when lift_z_m > 0)
+                if has_lift:
+                    if is_step:
+                        self._wait_rack_step(
+                            f"{fname} (3/{n_steps}): Next Step -> Cartesian +Z Lift ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f})"
+                        )
+                    with self.state.lock:
+                        self.state.status = "executing"
+                        self.state.status_detail = f"Rack Pick: {fname} -> Lift +Z ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f})"
+                    self.state.log(
+                        f"[RACK PICK] {fname}: Lift ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f}) [Cartesian +Z +{round(lift_z * 1000)}mm]"
+                    )
+                    if not dry:
+                        ok_lift = ctrl.move_to_traj(
+                            lift["x"], lift["y"], lift["z"], lift["roll"], lift["pitch"], lift["yaw"], duration=t_lift
+                        )
+                        if not ok_lift:
+                            raise RuntimeError(f"{fname}: Cartesian +Z Lift failed; halting before Retreat.")
+                        _wait_motion(ctrl, t_lift, abort_event=self.abort_event)
+                    else:
+                        if self.abort_event.wait(timeout=min(t_lift, 0.15)):
+                            raise ExecutionAborted("Emergency stop requested at Lift.")
+
+                # Step D: Straight-line Cartesian -X slide out -> Retreat at Z_k + lift_z_m
                 if is_step:
                     self._wait_rack_step(
-                        f"{fname} (3/4): Next Step -> Cartesian -X Retreat ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f})"
+                        f"{fname} ({ret_step}/{n_steps}): Next Step -> Cartesian -X Retreat ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f})"
                     )
                 with self.state.lock:
                     self.state.status = "executing"
@@ -3766,7 +3832,7 @@ class RobotWorker(threading.Thread):
                     if self.abort_event.wait(timeout=min(t_out, 0.15)):
                         raise ExecutionAborted("Emergency stop requested at Retreat.")
 
-                # Step D: Custom Joint-Space Post-Retreat Waypoints (transfer / place)
+                # Step E: Custom Joint-Space Post-Retreat Waypoints (transfer / place)
                 for p_idx, pwp in enumerate(post_retreat):
                     if self.abort_event.is_set():
                         raise ExecutionAborted("Emergency stop requested before Post-Retreat Waypoint.")
@@ -3780,7 +3846,7 @@ class RobotWorker(threading.Thread):
 
                     if is_step:
                         self._wait_rack_step(
-                            f"{fname} (4/4): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} (Grip: {pgrip or 'None'})"
+                            f"{fname} ({pr_step}/{n_steps}): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} (Grip: {pgrip or 'None'})"
                         )
                     with self.state.lock:
                         self.state.status = "executing"
