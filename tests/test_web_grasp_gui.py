@@ -3007,6 +3007,171 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.state._rack_force_real_detect = False
             self.state.active_overlay_mode = "station"
 
+    def test_well_plate_picking_isolated_config_id2_and_apis(self) -> None:
+        """Verify Well Plate Picking tab, Marker ID 2 defaults, isolated API/state, Teach export, and execution."""
+        from types import SimpleNamespace
+        from calibration.aruco_pose import MarkerPose
+        from scripts.web_grasp_gui import _sanitize_rack_picking_config
+
+        res_html = self.fetch("/")
+        self.assertEqual(res_html.code, 200)
+        html = res_html.body.decode("utf-8")
+        for marker in (
+            "switchTab('well-plate')",
+            "Well Plate Picking",
+            'id="tab-well-plate"',
+            'id="wp-rack-marker-id"',
+            'id="wp-rack-dx-pre"',
+            'id="wp-rack-lift-z"',
+            'id="wp-rack-floors-list"',
+            'id="wp-rack-post-retreat-list"',
+            'id="btn-well-plate-safe-home"',
+            'id="btn-export-teach-well-plate"',
+        ):
+            self.assertIn(marker, html)
+
+        res_ov = self.fetch(
+            "/api/calib/overlay",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"tab": "well-plate"}),
+        )
+        self.assertEqual(res_ov.code, 200)
+        self.assertEqual(json.loads(res_ov.body.decode("utf-8"))["overlay_mode"], "well_plate_picking")
+
+        orig_wps_text = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_rack = copy.deepcopy(self.state.rack_picking)
+        orig_wp = copy.deepcopy(self.state.well_plate_picking)
+        orig_ctrl = self.state.controller
+        orig_driver = self.state.grasp_driver
+        orig_dry = self.state.dry_run
+        orig_enabled = self.state.robot_enabled
+        orig_he = self.state.T_hand_eye
+        orig_wp_det = self.state.well_plate_marker_detected
+        orig_wp_xyz = self.state.well_plate_marker_xyz
+        orig_wp_floors = self.state.well_plate_computed_floors
+        orig_staged = list(self.state.staged_waypoints)
+
+        try:
+            # 1. Missing well_plate_picking in legacy YAML initializes ID=2, dict=20, size=20mm without altering rack_picking
+            wps_doc = yaml.safe_load(orig_wps_text) or {}
+            wps_doc.pop("well_plate_picking", None)
+            self.state.waypoints_cfg_path.write_text(yaml.safe_dump(wps_doc, sort_keys=False), encoding="utf-8")
+            self.state.reload_waypoints_from_disk()
+            self.assertEqual(self.state.well_plate_picking["marker"]["dict_id"], 20)
+            self.assertEqual(self.state.well_plate_picking["marker"]["marker_id"], 2)
+            self.assertEqual(self.state.well_plate_picking["marker"]["size_m"], 0.020)
+            self.assertEqual(self.state.rack_picking, orig_rack)
+
+            # 2. /api/well-plate GET, POST update, and /api/status isolation
+            res_get = self.fetch("/api/well-plate")
+            self.assertEqual(res_get.code, 200)
+            get_body = json.loads(res_get.body.decode("utf-8"))
+            self.assertEqual(get_body["profile"], "well_plate")
+            self.assertEqual(get_body["well_plate_picking"]["marker"]["marker_id"], 2)
+
+            custom_wp = _sanitize_rack_picking_config({
+                "marker": {"dict_id": 20, "marker_id": 2, "size_m": 0.020, "avg_frames": 4},
+                "offsets": {"dx_pre_m": -0.076, "dy_m": 0.0, "slide_x_m": 0.076, "lift_z_m": 0.008},
+                "approach_rpy": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                "seed_joints": [round(float(np.radians(v)), 5) for v in (48.6, -73.0, -26.1, -46.9, 48.6, 0.0)],
+                "floors": [{"name": "Plate Floor 1", "dz_m": -0.04, "enabled": True}],
+            }, cfg=self.state.cfg, default_marker_id=2)
+            self.state.well_plate_marker_detected = True
+            self.state.well_plate_marker_xyz = [0.333, 0.170, 0.270]
+            res_upd = self.fetch(
+                "/api/well-plate",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "update", "well_plate_picking": custom_wp, "save_to_disk": True}),
+            )
+            self.assertEqual(res_upd.code, 200)
+            upd_body = json.loads(res_upd.body.decode("utf-8"))
+            self.assertTrue(upd_body["computed_floors"]["all_selected_valid"])
+            self.assertEqual(upd_body["well_plate_picking"]["marker"]["marker_id"], 2)
+            # Confirm rack_picking remained completely unaffected
+            self.assertEqual(self.state.rack_picking, orig_rack)
+
+            # Check /api/status exposes well_plate marker state independently
+            res_st = self.fetch("/api/status")
+            self.assertEqual(res_st.code, 200)
+            st_body = json.loads(res_st.body.decode("utf-8"))
+            self.assertTrue(st_body["well_plate_marker_detected"])
+            self.assertEqual(st_body["well_plate_marker_xyz"], [0.333, 0.170, 0.270])
+
+            # 3. Teach export target="well_plate_post_retreat" writes only to well_plate_picking
+            self.state.staged_waypoints.clear()
+            self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "stage_add", "mode": "joints", "duration": 1.2, "gripper": "open", "gripper_open_m": 0.088}),
+            )
+            res_commit = self.fetch(
+                "/api/teach/commit",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "commit", "target": "well_plate_post_retreat"}),
+            )
+            self.assertEqual(res_commit.code, 200)
+            self.assertEqual(len(self.state.well_plate_picking["post_retreat_waypoints"]), 1)
+            self.assertEqual(self.state.rack_picking["post_retreat_waypoints"], orig_rack["post_retreat_waypoints"])
+
+            # 4. Execution uses Marker ID 2 detector & executes Grasp -> Lift -> Retreat cleanly
+            q_live = np.zeros(6, dtype=np.float64)
+            mock_ctrl = SimpleNamespace(
+                _n=6, _dt=0.01, _running=True, _q_target=q_live.copy(), _traj=[], _moving=False,
+                _send_thread=None, _stop_send=threading.Event(),
+                move_to_traj=Mock(return_value=True),
+                rebotarm=SimpleNamespace(get_state=lambda: (q_live.copy(), np.zeros(6), np.zeros(6))),
+            )
+            mock_driver = Mock()
+            mock_driver.grasp.return_value = True
+            mock_driver.get_tcp_pose.return_value = np.eye(4, dtype=np.float64)
+            self.state.controller = mock_ctrl
+            self.state.grasp_driver = mock_driver
+            self.state.dry_run = False
+            self.state.robot_enabled = True
+            self.state.T_hand_eye = np.eye(4, dtype=np.float64)
+            self.state.latest_raw_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+            self.state.live_camera_K = np.eye(3, dtype=np.float64)
+            self.state.live_camera_D = np.zeros((1, 5), dtype=np.float64)
+
+            seen_marker_ids: list[int] = []
+            def _fake_detect(det_self, bgr, K, D):
+                seen_marker_ids.append(int(getattr(det_self, "_tid", -1)))
+                return MarkerPose(id=2, T_marker2cam=np.array([[0, -1, 0, 0.333], [1, 0, 0, 0.170], [0, 0, 1, 0.270], [0, 0, 0, 1]], dtype=float))
+
+            worker = RobotWorker(self.state)
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None), \
+                 patch("scripts.web_grasp_gui._cam_to_base", return_value=np.eye(4, dtype=np.float64)), \
+                 patch("scripts.web_grasp_gui.ArUcoDetector.detect", autospec=True, side_effect=_fake_detect):
+                worker._execute_rack_picking({"profile": "well_plate", "mode": "all", "scan_first": True})
+
+            self.assertTrue(all(mid == 2 for mid in seen_marker_ids) and len(seen_marker_ids) == 4)
+            # Scan Ready Pose (1) + Floor 1 (Grasp + Lift + Retreat = 3) + Return Scan Ready Pose (1) = 5 calls
+            self.assertEqual(mock_ctrl.move_to_traj.call_count, 5)
+            calls = mock_ctrl.move_to_traj.call_args_list
+            self.assertEqual(calls[1].args[:6], (0.333, 0.17, 0.23, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[2].args[:6], (0.333, 0.17, 0.238, 0.0, 0.0, 0.0))
+            self.assertEqual(calls[3].args[:6], (0.257, 0.17, 0.238, 0.0, 0.0, 0.0))
+            self.assertEqual(self.state.rack_picking, orig_rack)
+        finally:
+            self.state.waypoints_cfg_path.write_text(orig_wps_text, encoding="utf-8")
+            self.state.rack_picking = orig_rack
+            self.state.well_plate_picking = orig_wp
+            self.state.controller = orig_ctrl
+            self.state.grasp_driver = orig_driver
+            self.state.dry_run = orig_dry
+            self.state.robot_enabled = orig_enabled
+            self.state.T_hand_eye = orig_he
+            self.state.well_plate_marker_detected = orig_wp_det
+            self.state.well_plate_marker_xyz = orig_wp_xyz
+            self.state.well_plate_computed_floors = orig_wp_floors
+            self.state.staged_waypoints = orig_staged
+            self.state.active_overlay_mode = "station"
+
 
 if __name__ == "__main__":
     unittest.main()

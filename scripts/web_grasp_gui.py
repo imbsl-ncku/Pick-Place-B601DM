@@ -629,13 +629,16 @@ def _clamp_finite_float(
     return round(float(np.clip(float(default), lo, hi)), decimals)
 
 
-def _default_rack_picking_config(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+def _default_rack_picking_config(
+    cfg: Optional[dict[str, Any]] = None,
+    default_marker_id: int = 0,
+) -> dict[str, Any]:
     """Return default persistent configuration for AprilTag Rack Picking (Option B)."""
     ready_cfg = ((cfg or {}).get("robot") or {}).get("ready_pose") or LOCAL_READY_POSE
     return {
         "marker": {
             "dict_id": 20,      # cv2.aruco.DICT_APRILTAG_36h11
-            "marker_id": 0,
+            "marker_id": int(default_marker_id),
             "size_m": 0.020,    # 20 mm
             "avg_frames": 8,
         },
@@ -680,9 +683,13 @@ def _default_rack_picking_config(cfg: Optional[dict[str, Any]] = None) -> dict[s
     }
 
 
-def _sanitize_rack_picking_config(raw: Any, cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Validate and normalize rack_picking config fields safely without mutating caller data."""
-    base = _default_rack_picking_config(cfg)
+def _sanitize_rack_picking_config(
+    raw: Any,
+    cfg: Optional[dict[str, Any]] = None,
+    default_marker_id: int = 0,
+) -> dict[str, Any]:
+    """Validate and normalize rack/well-plate picking config fields safely without mutating caller data."""
+    base = _default_rack_picking_config(cfg, default_marker_id=default_marker_id)
     if not isinstance(raw, dict):
         return base
 
@@ -778,6 +785,50 @@ def _sanitize_rack_picking_config(raw: Any, cfg: Optional[dict[str, Any]] = None
         base["post_retreat_waypoints"] = _sanitize_fixed_sequence_items(raw["post_retreat_waypoints"])
 
     return base
+
+
+def _normalize_rack_profile(profile: Any = "rack") -> str:
+    """Normalize station profile identifier ('rack' or 'well_plate')."""
+    p = str(profile or "rack").strip().lower()
+    if p in ("well_plate", "well-plate", "well_plate_picking", "well-plate-picking", "wellplate"):
+        return "well_plate"
+    return "rack"
+
+
+def _rack_profile_meta(profile: Any = "rack") -> dict[str, Any]:
+    """Return isolated attribute/API/log metadata for 'rack' vs 'well_plate' picking tabs."""
+    norm = _normalize_rack_profile(profile)
+    if norm == "well_plate":
+        return {
+            "profile": "well_plate",
+            "cfg_attr": "well_plate_picking",
+            "detected_attr": "well_plate_marker_detected",
+            "pose_attr": "well_plate_marker_pose_base",
+            "xyz_attr": "well_plate_marker_xyz",
+            "floors_attr": "well_plate_computed_floors",
+            "yaml_key": "well_plate_picking",
+            "default_marker_id": 2,
+            "log_tag": "[WELL PLATE]",
+            "status_prefix": "Well Plate",
+            "error_source": "WellPlatePicking",
+            "detector_attr": "_well_plate_aruco_detector",
+            "detector_key_attr": "_well_plate_aruco_key",
+        }
+    return {
+        "profile": "rack",
+        "cfg_attr": "rack_picking",
+        "detected_attr": "rack_marker_detected",
+        "pose_attr": "rack_marker_pose_base",
+        "xyz_attr": "rack_marker_xyz",
+        "floors_attr": "rack_computed_floors",
+        "yaml_key": "rack_picking",
+        "default_marker_id": 0,
+        "log_tag": "[RACK PICK]",
+        "status_prefix": "Rack Pick",
+        "error_source": "RackPicking",
+        "detector_attr": "_rack_aruco_detector",
+        "detector_key_attr": "_rack_aruco_key",
+    }
 
 
 def _compute_rack_floor_plan(
@@ -976,8 +1027,8 @@ def _move_joints_min_jerk(
         if eff_dur < min_safe_dur:
             eff_dur = min_safe_dur
 
-    dt_raw = getattr(ctrl, "_dt", 0.01)
-    dt = float(dt_raw) if isinstance(dt_raw, (int, float, np.floating)) and dt_raw > 0 else 0.01
+    dt_raw = getattr(ctrl, "_dt", 0.005)
+    dt = float(dt_raw) if isinstance(dt_raw, (int, float, np.floating)) and dt_raw > 0 else 0.005
     num_steps = max(2, int(math.ceil(eff_dur / dt)) + 1)
     s_grid = np.linspace(0.0, 1.0, num_steps)
     # Quintic min-jerk profile guarantees zero velocity & zero acceleration at endpoints
@@ -998,10 +1049,12 @@ def _move_joints_min_jerk(
         stop_send.clear()
 
     def _send_joint_loop() -> None:
-        interval = eff_dur / max(1, len(pts))
+        n_pts = len(pts)
+        step_dt = eff_dur / max(1, n_pts - 1)
         q_buf = getattr(ctrl, "_q_target", None)
         is_real_buf = isinstance(q_buf, np.ndarray)
-        for q_pt in pts:
+        t_start = time.monotonic()
+        for idx, q_pt in enumerate(pts):
             if (abort_event is not None and abort_event.is_set()) or (
                 isinstance(stop_send, threading.Event) and stop_send.is_set()
             ):
@@ -1011,16 +1064,21 @@ def _move_joints_min_jerk(
                 q_buf[:n] = q_pt
             else:
                 ctrl._q_target = q_pt.copy()
+            if idx >= n_pts - 1:
+                break
+            wait_s = (t_start + (idx + 1) * step_dt) - time.monotonic()
+            if wait_s <= 0.0:
+                continue
             if abort_event is not None:
-                if abort_event.wait(timeout=interval):
+                if abort_event.wait(timeout=wait_s):
                     ctrl._moving = False
                     return
             elif isinstance(stop_send, threading.Event):
-                if stop_send.wait(timeout=interval):
+                if stop_send.wait(timeout=wait_s):
                     ctrl._moving = False
                     return
             else:
-                time.sleep(interval)
+                time.sleep(wait_s)
         ctrl._moving = False
 
     send_thread = threading.Thread(target=_send_joint_loop, daemon=True)
@@ -1323,6 +1381,11 @@ class SystemState:
         self.rack_marker_pose_base: Optional[np.ndarray] = None
         self.rack_marker_xyz: Optional[list[float]] = None
         self.rack_computed_floors: Optional[dict[str, Any]] = None
+        self.well_plate_picking: dict[str, Any] = _default_rack_picking_config(self.cfg, default_marker_id=2)
+        self.well_plate_marker_detected: bool = False
+        self.well_plate_marker_pose_base: Optional[np.ndarray] = None
+        self.well_plate_marker_xyz: Optional[list[float]] = None
+        self.well_plate_computed_floors: Optional[dict[str, Any]] = None
         self.rack_step_event: threading.Event = threading.Event()
         self.live_camera_K: Optional[np.ndarray] = None
         self.live_camera_D: Optional[np.ndarray] = None
@@ -1462,6 +1525,13 @@ class SystemState:
                     else:
                         self.rack_picking = _default_rack_picking_config(self.cfg)
 
+                    if "well_plate_picking" in wps_doc and isinstance(wps_doc["well_plate_picking"], dict):
+                        self.well_plate_picking = _sanitize_rack_picking_config(
+                            wps_doc["well_plate_picking"], cfg=self.cfg, default_marker_id=2
+                        )
+                    else:
+                        self.well_plate_picking = _default_rack_picking_config(self.cfg, default_marker_id=2)
+
                     m_params = wps_doc.get("motion_parameters", {})
                     if "fixed_grasp_rpy" in m_params and isinstance(m_params["fixed_grasp_rpy"], dict):
                         self.fixed_grasp_rpy = dict(m_params["fixed_grasp_rpy"])
@@ -1498,6 +1568,7 @@ class SystemState:
                 self.pregrasp_config = dict(PREGRASP_OFFSET_BASE)
                 self.pregrasp_config["enabled"] = ENABLE_PREGRASP
                 self.rack_picking = _default_rack_picking_config(self.cfg)
+                self.well_plate_picking = _default_rack_picking_config(self.cfg, default_marker_id=2)
                 self.log(f"Using default waypoints: {len(self.approach_waypoints)} approach, {len(self.retreat_waypoints)} retreat.")
 
     def save_waypoints_to_disk(self) -> bool:
@@ -1533,6 +1604,9 @@ class SystemState:
                     "fixed_close_m": self.gripper_fixed_close_m,
                 }
                 wps_doc["rack_picking"] = copy.deepcopy(getattr(self, "rack_picking", _default_rack_picking_config(self.cfg)))
+                wps_doc["well_plate_picking"] = copy.deepcopy(
+                    getattr(self, "well_plate_picking", _default_rack_picking_config(self.cfg, default_marker_id=2))
+                )
 
                 with open(self.waypoints_cfg_path, "w", encoding="utf-8") as f:
                     yaml.dump(wps_doc, f, default_flow_style=False, sort_keys=False)
@@ -1912,21 +1986,28 @@ class VisionWorker(threading.Thread):
                     continue
 
                 # ------------------------------------------------------------------
-                # RACK PICKING (APRILTAG 36H11) OVERLAY
+                # RACK / WELL PLATE PICKING (APRILTAG 36H11) OVERLAY
                 # ------------------------------------------------------------------
-                if overlay_mode == "rack_picking":
+                if overlay_mode in ("rack_picking", "well_plate_picking"):
+                    pmeta = _rack_profile_meta("well_plate" if overlay_mode == "well_plate_picking" else "rack")
                     with self.state.lock:
-                        rack_cfg = copy.deepcopy(getattr(self.state, "rack_picking", _default_rack_picking_config(current_cfg)))
+                        rack_cfg = copy.deepcopy(
+                            getattr(
+                                self.state,
+                                pmeta["cfg_attr"],
+                                _default_rack_picking_config(current_cfg, default_marker_id=pmeta["default_marker_id"]),
+                            )
+                        )
                     m_cfg = rack_cfg.get("marker", {})
                     m_size = float(m_cfg.get("size_m", 0.020))
                     m_dict = int(m_cfg.get("dict_id", 20))
-                    m_id = int(m_cfg.get("marker_id", 0))
+                    m_id = int(m_cfg.get("marker_id", pmeta["default_marker_id"]))
                     det_key = (round(m_size, 5), m_dict, m_id)
-                    rack_det = getattr(self, "_rack_aruco_detector", None)
-                    if rack_det is None or getattr(self, "_rack_aruco_key", None) != det_key:
+                    rack_det = getattr(self, pmeta["detector_attr"], None)
+                    if rack_det is None or getattr(self, pmeta["detector_key_attr"], None) != det_key:
                         rack_det = ArUcoDetector(marker_length_m=m_size, aruco_dict_id=m_dict, target_marker_id=m_id)
-                        self._rack_aruco_detector = rack_det
-                        self._rack_aruco_key = det_key
+                        setattr(self, pmeta["detector_attr"], rack_det)
+                        setattr(self, pmeta["detector_key_attr"], det_key)
 
                     cam_D = getattr(cam, "D", None)
                     if cam_D is None:
@@ -1948,9 +2029,9 @@ class VisionWorker(threading.Thread):
                         p_m = T_m2b[:3, 3]
                         marker_xyz = [round(float(p_m[0]), 4), round(float(p_m[1]), 4), round(float(p_m[2]), 4)]
                         with self.state.lock:
-                            self.state.rack_marker_detected = True
-                            self.state.rack_marker_pose_base = T_m2b
-                            self.state.rack_marker_xyz = list(marker_xyz)
+                            setattr(self.state, pmeta["detected_attr"], True)
+                            setattr(self.state, pmeta["pose_attr"], T_m2b)
+                            setattr(self.state, pmeta["xyz_attr"], list(marker_xyz))
 
                         R_m = marker_pose.T_marker2cam[:3, :3]
                         t_m = marker_pose.T_marker2cam[:3, 3]
@@ -1991,14 +2072,14 @@ class VisionWorker(threading.Thread):
                             if uv_ret is not None:
                                 cv2.circle(display, uv_ret, 4, (255, 100, 220), -1)
 
-                        status_label = f"APRILTAG #{m_id} ({round(m_size * 1000):.0f}mm) | Base: ({marker_xyz[0]:+.3f}, {marker_xyz[1]:+.3f}, {marker_xyz[2]:+.3f})"
+                        status_label = f"{pmeta['status_prefix'].upper()} APRILTAG #{m_id} ({round(m_size * 1000):.0f}mm) | Base: ({marker_xyz[0]:+.3f}, {marker_xyz[1]:+.3f}, {marker_xyz[2]:+.3f})"
                         banner_color = (0, 210, 90)
                     else:
                         with self.state.lock:
-                            self.state.rack_marker_detected = False
-                            self.state.rack_marker_pose_base = None
-                            self.state.rack_marker_xyz = None
-                        status_label = f"SEARCHING APRILTAG 36H11 (ID {m_id}, {round(m_size * 1000):.0f}mm)..."
+                            setattr(self.state, pmeta["detected_attr"], False)
+                            setattr(self.state, pmeta["pose_attr"], None)
+                            setattr(self.state, pmeta["xyz_attr"], None)
+                        status_label = f"{pmeta['status_prefix'].upper()}: SEARCHING APRILTAG 36H11 (ID {m_id}, {round(m_size * 1000):.0f}mm)..."
                         banner_color = (0, 165, 255)
 
                     banner_w = max(400, int(len(status_label) * 8.4 * scale_ratio) + 48)
@@ -2414,7 +2495,7 @@ class RobotWorker(threading.Thread):
             try:
                 selected = selected_arm_config(robot_cfg.get("repo_root"))
                 rebotarm = RebotArm()
-                controller = RebotArmEndPose(rebotarm, arm_control_mode=selected.controller_mode)
+                controller = RebotArmEndPose(rebotarm, dt=0.005, arm_control_mode=selected.controller_mode)
                 grasp_driver = GraspDriver(
                     rebotarm,
                     controller,
@@ -2522,7 +2603,10 @@ class RobotWorker(threading.Thread):
                     elif action == "step_fixed_motion":
                         self.step_fixed_motion()
                     elif action == "rack_scan":
-                        self._execute_rack_scan(move_to_ready=bool((data or {}).get("move_to_ready", True)))
+                        self._execute_rack_scan(
+                            move_to_ready=bool((data or {}).get("move_to_ready", True)),
+                            profile=(data or {}).get("profile", "rack"),
+                        )
                     elif action == "rack_execute":
                         self._execute_rack_picking(data or {})
                     elif action == "step_rack_picking":
@@ -3520,10 +3604,10 @@ class RobotWorker(threading.Thread):
         with self.state.lock:
             self.state.status = "waiting_step"
             self.state.status_detail = prompt
-        self.state.log(f"[RACK PICK] [STEP] {prompt}")
+        self.state.log(f"[STEP] {prompt}")
         while not self.state.rack_step_event.is_set():
             if self.abort_event.wait(timeout=0.1):
-                raise ExecutionAborted("Emergency stop requested during Rack Picking step wait.")
+                raise ExecutionAborted("Emergency stop requested during step wait.")
 
     def _detect_rack_marker_sample(
         self,
@@ -3564,12 +3648,20 @@ class RobotWorker(threading.Thread):
             return None
         return p_b
 
-    def _execute_rack_scan(self, move_to_ready: bool = True, standalone: bool = True) -> list[float]:
+    def _execute_rack_scan(
+        self,
+        move_to_ready: bool = True,
+        standalone: bool = True,
+        profile: str = "rack",
+    ) -> list[float]:
         """Move to Scan Ready Pose, average AprilTag 36h11 detections, and pre-compute Option B floor plan."""
+        pmeta = _rack_profile_meta(profile)
+        ltag = pmeta["log_tag"]
+        spfx = pmeta["status_prefix"]
         with self.state.lock:
             ctrl = self.state.controller
             dry = self.state.dry_run or ctrl is None
-            rack_cfg = copy.deepcopy(self.state.rack_picking)
+            rack_cfg = copy.deepcopy(getattr(self.state, pmeta["cfg_attr"]))
             T_he = self.state.T_hand_eye
             cfg = self.state.cfg
 
@@ -3586,12 +3678,15 @@ class RobotWorker(threading.Thread):
         self.abort_event.clear()
         with self.state.lock:
             self.state.status = "executing"
-            self.state.status_detail = "Rack Pick: Moving to Scan Ready Pose..."
+            self.state.status_detail = f"{spfx}: Moving to Scan Ready Pose..."
 
         if move_to_ready:
-            scan_pose = rack_cfg.get("scan_ready_pose", _default_rack_picking_config(cfg)["scan_ready_pose"])
+            scan_pose = rack_cfg.get(
+                "scan_ready_pose",
+                _default_rack_picking_config(cfg, default_marker_id=pmeta["default_marker_id"])["scan_ready_pose"],
+            )
             self.state.log(
-                f"[RACK PICK] Moving to Scan Ready Pose ({scan_pose['x']:.3f}, {scan_pose['y']:.3f}, {scan_pose['z']:.3f})..."
+                f"{ltag} Moving to Scan Ready Pose ({scan_pose['x']:.3f}, {scan_pose['y']:.3f}, {scan_pose['z']:.3f})..."
             )
             _move_ready(
                 ctrl,
@@ -3606,14 +3701,15 @@ class RobotWorker(threading.Thread):
 
         m_cfg = rack_cfg.get("marker", {})
         avg_frames = max(1, int(m_cfg.get("avg_frames", 8)))
+        m_id = int(m_cfg.get("marker_id", pmeta["default_marker_id"]))
         detector = ArUcoDetector(
             marker_length_m=float(m_cfg.get("size_m", 0.020)),
             aruco_dict_id=int(m_cfg.get("dict_id", 20)),
-            target_marker_id=int(m_cfg.get("marker_id", 0)),
+            target_marker_id=m_id,
         )
 
         with self.state.lock:
-            self.state.status_detail = f"Rack Pick: Scanning AprilTag #{m_cfg.get('marker_id', 0)} ({avg_frames} frames)..."
+            self.state.status_detail = f"{spfx}: Scanning AprilTag #{m_id} ({avg_frames} frames)..."
 
         samples: list[np.ndarray] = []
         deadline = time.monotonic() + (1.0 if dry else 4.0)
@@ -3630,11 +3726,11 @@ class RobotWorker(threading.Thread):
 
         if not samples:
             with self.state.lock:
-                self.state.rack_marker_detected = False
-                self.state.rack_marker_xyz = None
-                self.state.rack_computed_floors = None
+                setattr(self.state, pmeta["detected_attr"], False)
+                setattr(self.state, pmeta["xyz_attr"], None)
+                setattr(self.state, pmeta["floors_attr"], None)
             raise RuntimeError(
-                f"AprilTag 36h11 ID {m_cfg.get('marker_id', 0)} ({round(float(m_cfg.get('size_m', 0.02)) * 1000):.0f}mm) not detected within timeout."
+                f"AprilTag 36h11 ID {m_id} ({round(float(m_cfg.get('size_m', 0.02)) * 1000):.0f}mm) not detected within timeout."
             )
 
         med = np.median(np.vstack(samples), axis=0)
@@ -3642,28 +3738,32 @@ class RobotWorker(threading.Thread):
         plan = _compute_rack_floor_plan(marker_xyz, rack_cfg, ctrl=ctrl)
 
         with self.state.lock:
-            self.state.rack_marker_detected = True
-            self.state.rack_marker_xyz = marker_xyz
-            self.state.rack_computed_floors = plan
+            setattr(self.state, pmeta["detected_attr"], True)
+            setattr(self.state, pmeta["xyz_attr"], marker_xyz)
+            setattr(self.state, pmeta["floors_attr"], plan)
             if standalone:
                 self.state.status = "live"
-                self.state.status_detail = f"Rack Pick: Marker Scanned at ({marker_xyz[0]:.3f}, {marker_xyz[1]:.3f}, {marker_xyz[2]:.3f})"
+                self.state.status_detail = f"{spfx}: Marker Scanned at ({marker_xyz[0]:.3f}, {marker_xyz[1]:.3f}, {marker_xyz[2]:.3f})"
 
         self.state.log_success(
-            f"[RACK PICK] Scanned AprilTag #{m_cfg.get('marker_id', 0)} over {len(samples)} frame(s): "
+            f"{ltag} Scanned AprilTag #{m_id} over {len(samples)} frame(s): "
             f"Base=({marker_xyz[0]:.4f}, {marker_xyz[1]:.4f}, {marker_xyz[2]:.4f})"
         )
         return marker_xyz
 
     def _execute_rack_picking(self, options: dict[str, Any]) -> None:
-        """Execute Option B Rack Picking: Joint move -> Pregrasp -> Cartesian +X Grasp -> Cartesian -X Retreat -> Post-Retreat Waypoints."""
+        """Execute Option B Rack/Well-Plate Picking: Pregrasp -> Grasp(+X) -> Lift(+Z) -> Retreat(-X) -> Post-Retreat."""
+        pmeta = _rack_profile_meta(options.get("profile", "rack"))
+        ltag = pmeta["log_tag"]
+        spfx = pmeta["status_prefix"]
         with self.state.lock:
             ctrl = self.state.controller
             driver = self.state.grasp_driver
             dry = self.state.dry_run or ctrl is None
-            rack_cfg = copy.deepcopy(self.state.rack_picking)
+            rack_cfg = copy.deepcopy(getattr(self.state, pmeta["cfg_attr"]))
             cfg = self.state.cfg
-            cached_xyz = list(self.state.rack_marker_xyz) if self.state.rack_marker_xyz is not None else None
+            raw_cached = getattr(self.state, pmeta["xyz_attr"], None)
+            cached_xyz = list(raw_cached) if raw_cached is not None else None
 
         mode = str(options.get("mode", "all")).lower()
         is_step = (mode == "step")
@@ -3677,21 +3777,21 @@ class RobotWorker(threading.Thread):
         try:
             # 1. Scan AprilTag (or reuse validated scan if explicitly requested)
             if scan_first or cached_xyz is None:
-                marker_xyz = self._execute_rack_scan(move_to_ready=True, standalone=False)
+                marker_xyz = self._execute_rack_scan(move_to_ready=True, standalone=False, profile=pmeta["profile"])
             else:
                 marker_xyz = cached_xyz
 
             if self.abort_event.is_set():
-                raise ExecutionAborted("Emergency stop requested after rack scan.")
+                raise ExecutionAborted(f"Emergency stop requested after {spfx} scan.")
 
             # 2. Pre-flight Seeded IK validation for all selected floors
             plan = _compute_rack_floor_plan(marker_xyz, rack_cfg, ctrl=ctrl, floor_indices=floor_indices)
             with self.state.lock:
-                self.state.rack_computed_floors = plan
+                setattr(self.state, pmeta["floors_attr"], plan)
 
             selected_floors = [f for f in plan["floors"] if f.get("selected")]
             if not selected_floors:
-                raise ValueError("No enabled/selected floors to pick in Rack Picking configuration.")
+                raise ValueError(f"No enabled/selected floors to pick in {spfx} configuration.")
             if not plan.get("all_selected_valid", False):
                 bad = next((f for f in selected_floors if not f.get("valid")), None)
                 reason = bad["error"] if bad and bad.get("error") else "Floor IK pre-flight failed."
@@ -3702,7 +3802,7 @@ class RobotWorker(threading.Thread):
             post_retreat = copy.deepcopy(rack_cfg.get("post_retreat_waypoints", []))
             if not post_retreat:
                 raise ValueError(
-                    "Post-Retreat Waypoints list is empty. Add transfer/place waypoints before starting so dishes are not held mid-air."
+                    "Post-Retreat Waypoints list is empty. Add transfer/place waypoints before starting so items are not held mid-air."
                 )
             pr_check = self.validate_fixed_sequence_feasibility(post_retreat)
             if not pr_check.get("all_valid", False):
@@ -3728,7 +3828,7 @@ class RobotWorker(threading.Thread):
             t_out = float(dur.get("slide_out_s", 1.8))
 
             self.state.log(
-                f"[RACK PICK] Starting Option B execution ({mode.upper()}) for {len(selected_floors)} floor(s), "
+                f"{ltag} Starting Option B execution ({mode.upper()}) for {len(selected_floors)} floor(s), "
                 f"open={round(open_m * 1000)}mm, force={close_force_nm:.2f}Nm, lift={round(lift_z * 1000)}mm..."
             )
 
@@ -3746,13 +3846,13 @@ class RobotWorker(threading.Thread):
                 # Step A: Joint-space move outside rack -> Pregrasp + Open gripper
                 if is_step:
                     self._wait_rack_step(
-                        f"{fname} (1/{n_steps}): Next Step -> Joint Move to Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f}) & Open {round(open_m * 1000)}mm"
+                        f"{spfx}: {fname} (1/{n_steps}): Next Step -> Joint Move to Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f}) & Open {round(open_m * 1000)}mm"
                     )
                 with self.state.lock:
                     self.state.status = "executing"
-                    self.state.status_detail = f"Rack Pick: {fname} -> Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f})"
+                    self.state.status_detail = f"{spfx}: {fname} -> Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f})"
                 self.state.log(
-                    f"[RACK PICK] {fname}: Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f}) [Joint Move, Open {round(open_m * 1000)}mm]"
+                    f"{ltag} {fname}: Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f}) [Joint Move, Open {round(open_m * 1000)}mm]"
                 )
                 if not dry:
                     eff_dur = _move_joints_min_jerk(ctrl, q_pre, duration=t_to_pre, abort_event=self.abort_event)
@@ -3766,13 +3866,13 @@ class RobotWorker(threading.Thread):
                 # Step B: Straight-line Cartesian +X slide into shelf -> Grasp + Close at force
                 if is_step:
                     self._wait_rack_step(
-                        f"{fname} (2/{n_steps}): Next Step -> Cartesian +X Slide to Grasp ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f}) & Close {close_force_nm:.2f}Nm"
+                        f"{spfx}: {fname} (2/{n_steps}): Next Step -> Cartesian +X Slide to Grasp ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f}) & Close {close_force_nm:.2f}Nm"
                     )
                 with self.state.lock:
                     self.state.status = "executing"
-                    self.state.status_detail = f"Rack Pick: {fname} -> Grasp +X Slide ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f})"
+                    self.state.status_detail = f"{spfx}: {fname} -> Grasp +X Slide ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f})"
                 self.state.log(
-                    f"[RACK PICK] {fname}: Grasp ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f}) [Cartesian +X, Force {close_force_nm:.2f}Nm]"
+                    f"{ltag} {fname}: Grasp ({gr['x']:.3f}, {gr['y']:.3f}, {gr['z']:.3f}) [Cartesian +X, Force {close_force_nm:.2f}Nm]"
                 )
                 if not dry:
                     ok_in = ctrl.move_to_traj(
@@ -3791,13 +3891,13 @@ class RobotWorker(threading.Thread):
                 if has_lift:
                     if is_step:
                         self._wait_rack_step(
-                            f"{fname} (3/{n_steps}): Next Step -> Cartesian +Z Lift ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f})"
+                            f"{spfx}: {fname} (3/{n_steps}): Next Step -> Cartesian +Z Lift ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f})"
                         )
                     with self.state.lock:
                         self.state.status = "executing"
-                        self.state.status_detail = f"Rack Pick: {fname} -> Lift +Z ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f})"
+                        self.state.status_detail = f"{spfx}: {fname} -> Lift +Z ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f})"
                     self.state.log(
-                        f"[RACK PICK] {fname}: Lift ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f}) [Cartesian +Z +{round(lift_z * 1000)}mm]"
+                        f"{ltag} {fname}: Lift ({lift['x']:.3f}, {lift['y']:.3f}, {lift['z']:.3f}) [Cartesian +Z +{round(lift_z * 1000)}mm]"
                     )
                     if not dry:
                         ok_lift = ctrl.move_to_traj(
@@ -3813,13 +3913,13 @@ class RobotWorker(threading.Thread):
                 # Step D: Straight-line Cartesian -X slide out -> Retreat at Z_k + lift_z_m
                 if is_step:
                     self._wait_rack_step(
-                        f"{fname} ({ret_step}/{n_steps}): Next Step -> Cartesian -X Retreat ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f})"
+                        f"{spfx}: {fname} ({ret_step}/{n_steps}): Next Step -> Cartesian -X Retreat ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f})"
                     )
                 with self.state.lock:
                     self.state.status = "executing"
-                    self.state.status_detail = f"Rack Pick: {fname} -> Retreat -X ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f})"
+                    self.state.status_detail = f"{spfx}: {fname} -> Retreat -X ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f})"
                 self.state.log(
-                    f"[RACK PICK] {fname}: Retreat ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f}) [Cartesian -X]"
+                    f"{ltag} {fname}: Retreat ({ret['x']:.3f}, {ret['y']:.3f}, {ret['z']:.3f}) [Cartesian -X]"
                 )
                 if not dry:
                     ok_out = ctrl.move_to_traj(
@@ -3846,11 +3946,11 @@ class RobotWorker(threading.Thread):
 
                     if is_step:
                         self._wait_rack_step(
-                            f"{fname} ({pr_step}/{n_steps}): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} (Grip: {pgrip or 'None'})"
+                            f"{spfx}: {fname} ({pr_step}/{n_steps}): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} (Grip: {pgrip or 'None'})"
                         )
                     with self.state.lock:
                         self.state.status = "executing"
-                        self.state.status_detail = f"Rack Pick: {fname} -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)}"
+                        self.state.status_detail = f"{spfx}: {fname} -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)}"
                     if not dry:
                         eff_pdur = _move_joints_min_jerk(ctrl, q_pwp, duration=pdur, abort_event=self.abort_event)
                         _wait_motion(ctrl, eff_pdur, abort_event=self.abort_event)
@@ -3874,27 +3974,30 @@ class RobotWorker(threading.Thread):
                             gripper_open_m=popen,
                         )
 
-            # Return cleanly to Rack Scan Ready Pose after finishing selected floors
+            # Return cleanly to Scan Ready Pose after finishing selected floors
             if self.abort_event.is_set():
                 raise ExecutionAborted("Emergency stop requested before returning to Scan Ready Pose.")
-            scan_pose = rack_cfg.get("scan_ready_pose", _default_rack_picking_config(cfg)["scan_ready_pose"])
+            scan_pose = rack_cfg.get(
+                "scan_ready_pose",
+                _default_rack_picking_config(cfg, default_marker_id=pmeta["default_marker_id"])["scan_ready_pose"],
+            )
             with self.state.lock:
-                self.state.status_detail = "Rack Pick: Returning to Scan Ready Pose..."
-            self.state.log("[RACK PICK] Returning to Rack Scan Ready Pose...")
+                self.state.status_detail = f"{spfx}: Returning to Scan Ready Pose..."
+            self.state.log(f"{ltag} Returning to Scan Ready Pose...")
             _move_ready(ctrl, scan_pose, grasp_driver=None, open_at_ready=False, dry_run=dry, abort_event=self.abort_event)
 
-            self.state.log_success(f"[RACK PICK] Completed {len(selected_floors)} floor(s) cleanly!")
+            self.state.log_success(f"{ltag} Completed {len(selected_floors)} floor(s) cleanly!")
             with self.state.lock:
                 self.state.status = "live"
-                self.state.status_detail = f"Rack Pick: Completed {len(selected_floors)} floor(s)"
+                self.state.status_detail = f"{spfx}: Completed {len(selected_floors)} floor(s)"
         except ExecutionAborted as ea:
-            self.state.log_warning(f"[STOP] Rack Picking aborted: {ea}")
+            self.state.log_warning(f"[STOP] {spfx} aborted: {ea}")
             raise
         except Exception as e:
-            self.state.log_error(f"Rack Picking failed: {e}", exc=e, source="RackPicking")
+            self.state.log_error(f"{spfx} failed: {e}", exc=e, source=pmeta["error_source"])
             with self.state.lock:
                 self.state.status = "live"
-                self.state.status_detail = f"Rack Pick Error: {e}"
+                self.state.status_detail = f"{spfx} Error: {e}"
 
     def _execute_start_teach_mode(self) -> None:
         with self.state.lock:
@@ -4320,6 +4423,8 @@ class StatusApiHandler(tornado.web.RequestHandler):
                 "benchmark": state.benchmark.get_status_summary(),
                 "rack_marker_detected": state.rack_marker_detected,
                 "rack_marker_xyz": state.rack_marker_xyz,
+                "well_plate_marker_detected": state.well_plate_marker_detected,
+                "well_plate_marker_xyz": state.well_plate_marker_xyz,
             }
         self.set_header("Content-Type", "application/json")
         self.write(json.dumps(data))
@@ -5130,7 +5235,7 @@ class TeachApiHandler(tornado.web.RequestHandler):
                         state.retreat_waypoints.extend(items_to_commit)
                         state.save_waypoints_to_disk()
                         state.log_success(f"[TEACH] Added {len(items_to_commit)} waypoint(s) to Retreat sequence.")
-                    elif target in ("fixed_sequence", "rack_post_retreat"):
+                    elif target in ("fixed_sequence", "rack_post_retreat", "well_plate_post_retreat"):
                         joint_items = []
                         for sw in state.staged_waypoints:
                             if sw.get("mode") == "joints" and isinstance(sw.get("joints"), (list, tuple)) and len(sw["joints"]) == 6:
@@ -5152,6 +5257,10 @@ class TeachApiHandler(tornado.web.RequestHandler):
                             state.fixed_waypoints.extend(joint_items)
                             state.save_waypoints_to_disk()
                             state.log_success(f"[TEACH] Added {len(joint_items)} Joint-Space waypoint(s) to Fixed Motion sequence.")
+                        elif target == "well_plate_post_retreat":
+                            state.well_plate_picking.setdefault("post_retreat_waypoints", []).extend(joint_items)
+                            state.save_waypoints_to_disk()
+                            state.log_success(f"[TEACH] Added {len(joint_items)} Joint-Space waypoint(s) to Well Plate Post-Retreat sequence.")
                         else:
                             state.rack_picking.setdefault("post_retreat_waypoints", []).extend(joint_items)
                             state.save_waypoints_to_disk()
@@ -5218,6 +5327,8 @@ class CalibOverlayApiHandler(tornado.web.RequestHandler):
                 mode = "hand_eye_calib"
             elif tab in ("rack-picking", "rack_picking", "rack"):
                 mode = "rack_picking"
+            elif tab in ("well-plate", "well_plate", "well_plate_picking", "well-plate-picking", "wellplate"):
+                mode = "well_plate_picking"
             else:
                 mode = "station"
             with state.lock:
@@ -5791,18 +5902,27 @@ INDEX_HTML = (Path(__file__).resolve().parent / "web_grasp_gui.html").read_text(
 
 
 class RackApiHandler(tornado.web.RequestHandler):
-    """GET and POST endpoints for Option B AprilTag Rack Picking configuration, IK plan preview, and execution."""
+    """GET and POST endpoints for Option B AprilTag Rack / Well Plate Picking config, IK preview, and execution."""
+
+    def initialize(self, default_profile: str = "rack") -> None:
+        self._default_profile = _normalize_rack_profile(default_profile)
+
+    def _resolve_profile(self, body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        raw_p = (body or {}).get("profile") or self.get_query_argument("profile", self._default_profile)
+        return _rack_profile_meta(raw_p)
 
     def get(self) -> None:
         state: SystemState = self.application.settings["system_state"]
         state.check_and_reload_if_modified()
+        pmeta = self._resolve_profile()
         with state.lock:
             ctrl = state.controller
-            rack_cfg = copy.deepcopy(state.rack_picking)
+            rack_cfg = copy.deepcopy(getattr(state, pmeta["cfg_attr"]))
             post_fk = _compute_fixed_sequence_fk_list(rack_cfg.get("post_retreat_waypoints", []), ctrl=ctrl)
-            marker_xyz = list(state.rack_marker_xyz) if state.rack_marker_xyz is not None else None
-            marker_det = bool(state.rack_marker_detected)
-            plan = copy.deepcopy(state.rack_computed_floors)
+            raw_xyz = getattr(state, pmeta["xyz_attr"], None)
+            marker_xyz = list(raw_xyz) if raw_xyz is not None else None
+            marker_det = bool(getattr(state, pmeta["detected_attr"], False))
+            plan = copy.deepcopy(getattr(state, pmeta["floors_attr"], None))
             if marker_xyz is not None and plan is None:
                 try:
                     plan = _compute_rack_floor_plan(marker_xyz, rack_cfg, ctrl=ctrl)
@@ -5810,7 +5930,8 @@ class RackApiHandler(tornado.web.RequestHandler):
                     plan = None
         self.set_header("Content-Type", "application/json")
         self.write(json.dumps({
-            "rack_picking": rack_cfg,
+            "profile": pmeta["profile"],
+            pmeta["yaml_key"]: rack_cfg,
             "post_retreat_waypoints_fk": post_fk,
             "marker_detected": marker_det,
             "marker_xyz": marker_xyz,
@@ -5824,29 +5945,40 @@ class RackApiHandler(tornado.web.RequestHandler):
         self.set_header("Content-Type", "application/json")
         try:
             body = json.loads(self.request.body or "{}")
+            pmeta = self._resolve_profile(body)
+            cfg_key = pmeta["yaml_key"]
             action = str(body.get("action", "update")).strip().lower()
 
             if action == "update":
                 with state.lock:
-                    merged = copy.deepcopy(state.rack_picking)
-                    incoming = body.get("rack_picking") if isinstance(body.get("rack_picking"), dict) else body
+                    merged = copy.deepcopy(getattr(state, pmeta["cfg_attr"]))
+                    if isinstance(body.get(cfg_key), dict):
+                        incoming = body[cfg_key]
+                    elif isinstance(body.get("rack_picking"), dict):
+                        incoming = body["rack_picking"]
+                    else:
+                        incoming = body
                     for key in ("marker", "scan_ready_pose", "approach_rpy", "offsets", "gripper", "durations", "seed_joints", "floors", "post_retreat_waypoints"):
                         if key in incoming:
                             if isinstance(incoming[key], dict) and isinstance(merged.get(key), dict):
                                 merged[key] = {**merged[key], **incoming[key]}
                             else:
                                 merged[key] = incoming[key]
-                    sanitized = _sanitize_rack_picking_config(merged, cfg=state.cfg)
-                    state.rack_picking = sanitized
+                    sanitized = _sanitize_rack_picking_config(
+                        merged, cfg=state.cfg, default_marker_id=pmeta["default_marker_id"]
+                    )
+                    setattr(state, pmeta["cfg_attr"], sanitized)
                     post_fk = _compute_fixed_sequence_fk_list(sanitized.get("post_retreat_waypoints", []), ctrl=state.controller)
-                    marker_xyz = list(state.rack_marker_xyz) if state.rack_marker_xyz is not None else None
+                    raw_xyz = getattr(state, pmeta["xyz_attr"], None)
+                    marker_xyz = list(raw_xyz) if raw_xyz is not None else None
                     plan = _compute_rack_floor_plan(marker_xyz, sanitized, ctrl=state.controller) if marker_xyz is not None else None
-                    state.rack_computed_floors = plan
+                    setattr(state, pmeta["floors_attr"], plan)
                     if body.get("save_to_disk", True):
                         state.save_waypoints_to_disk()
                 self.write(json.dumps({
                     "success": True,
-                    "rack_picking": sanitized,
+                    "profile": pmeta["profile"],
+                    cfg_key: sanitized,
                     "post_retreat_waypoints_fk": post_fk,
                     "computed_floors": plan,
                 }))
@@ -5854,10 +5986,14 @@ class RackApiHandler(tornado.web.RequestHandler):
 
             if action == "preview_plan":
                 with state.lock:
-                    rack_cfg = copy.deepcopy(state.rack_picking)
-                    if isinstance(body.get("rack_picking"), dict):
-                        rack_cfg = _sanitize_rack_picking_config({**rack_cfg, **body["rack_picking"]}, cfg=state.cfg)
-                    marker_xyz = body.get("marker_xyz") or (list(state.rack_marker_xyz) if state.rack_marker_xyz is not None else None)
+                    rack_cfg = copy.deepcopy(getattr(state, pmeta["cfg_attr"]))
+                    raw_override = body.get(cfg_key) if isinstance(body.get(cfg_key), dict) else body.get("rack_picking")
+                    if isinstance(raw_override, dict):
+                        rack_cfg = _sanitize_rack_picking_config(
+                            {**rack_cfg, **raw_override}, cfg=state.cfg, default_marker_id=pmeta["default_marker_id"]
+                        )
+                    raw_xyz = getattr(state, pmeta["xyz_attr"], None)
+                    marker_xyz = body.get("marker_xyz") or (list(raw_xyz) if raw_xyz is not None else None)
                     ctrl = state.controller
                 if marker_xyz is None:
                     self.set_status(400)
@@ -5865,22 +6001,23 @@ class RackApiHandler(tornado.web.RequestHandler):
                     return
                 plan = _compute_rack_floor_plan(marker_xyz, rack_cfg, ctrl=ctrl, floor_indices=body.get("floor_indices"))
                 with state.lock:
-                    state.rack_computed_floors = plan
-                self.write(json.dumps({"success": True, "computed_floors": plan}))
+                    setattr(state, pmeta["floors_attr"], plan)
+                self.write(json.dumps({"success": True, "profile": pmeta["profile"], "computed_floors": plan}))
                 return
 
             if action == "compute_offsets_from_live_pose":
                 live = _get_live_arm_pose(state)
                 cart = live["cartesian"]
                 with state.lock:
-                    marker_xyz = body.get("marker_xyz") or (list(state.rack_marker_xyz) if state.rack_marker_xyz is not None else None)
+                    raw_xyz = getattr(state, pmeta["xyz_attr"], None)
+                    marker_xyz = body.get("marker_xyz") or (list(raw_xyz) if raw_xyz is not None else None)
                     if marker_xyz is None:
                         self.set_status(400)
                         self.write(json.dumps({"success": False, "error": "Scan or place AprilTag marker in view before measuring live offsets."}))
                         return
                     xm, ym, zm = [float(v) for v in marker_xyz]
                     target_kind = str(body.get("target", "xy_pregrasp"))
-                    rack_cfg = copy.deepcopy(state.rack_picking)
+                    rack_cfg = copy.deepcopy(getattr(state, pmeta["cfg_attr"]))
                     if target_kind in ("xy_pregrasp", "all_floor"):
                         rack_cfg["offsets"]["dx_pre_m"] = round(float(cart["x"]) - xm, 4)
                         rack_cfg["offsets"]["dy_m"] = round(float(cart["y"]) - ym, 4)
@@ -5892,38 +6029,41 @@ class RackApiHandler(tornado.web.RequestHandler):
                             self.write(json.dumps({"success": False, "error": "Invalid floor_index."}))
                             return
                         floors[f_idx]["dz_m"] = round(float(cart["z"]) - zm, 4)
-                    sanitized = _sanitize_rack_picking_config(rack_cfg, cfg=state.cfg)
-                    state.rack_picking = sanitized
+                    sanitized = _sanitize_rack_picking_config(
+                        rack_cfg, cfg=state.cfg, default_marker_id=pmeta["default_marker_id"]
+                    )
+                    setattr(state, pmeta["cfg_attr"], sanitized)
                     plan = _compute_rack_floor_plan([xm, ym, zm], sanitized, ctrl=state.controller)
-                    state.rack_computed_floors = plan
+                    setattr(state, pmeta["floors_attr"], plan)
                     if body.get("save_to_disk", True):
                         state.save_waypoints_to_disk()
-                self.write(json.dumps({"success": True, "rack_picking": sanitized, "computed_floors": plan}))
+                self.write(json.dumps({"success": True, "profile": pmeta["profile"], cfg_key: sanitized, "computed_floors": plan}))
                 return
 
             if action == "scan":
-                robot_worker.submit("rack_scan", {"move_to_ready": bool(body.get("move_to_ready", True))})
-                self.write(json.dumps({"success": True}))
+                robot_worker.submit("rack_scan", {"move_to_ready": bool(body.get("move_to_ready", True)), "profile": pmeta["profile"]})
+                self.write(json.dumps({"success": True, "profile": pmeta["profile"]}))
                 return
 
             if action == "execute":
                 robot_worker.submit("rack_execute", {
+                    "profile": pmeta["profile"],
                     "mode": str(body.get("mode", "all")),
                     "scan_first": bool(body.get("scan_first", True)),
                     "floor_indices": body.get("floor_indices"),
                 })
-                self.write(json.dumps({"success": True}))
+                self.write(json.dumps({"success": True, "profile": pmeta["profile"]}))
                 return
 
             if action == "step":
                 robot_worker.step_rack_picking()
-                self.write(json.dumps({"success": True}))
+                self.write(json.dumps({"success": True, "profile": pmeta["profile"]}))
                 return
 
             self.set_status(400)
-            self.write(json.dumps({"success": False, "error": f"Unknown /api/rack action: {action}"}))
+            self.write(json.dumps({"success": False, "error": f"Unknown {self.request.path} action: {action}"}))
         except Exception as e:
-            state.log_error(f"Rack API error: {e}", exc=e, source="RackAPI")
+            state.log_error(f"{self.request.path} API error: {e}", exc=e, source="RackAPI")
             self.set_status(500)
             self.write(json.dumps({"success": False, "error": str(e)}))
 
@@ -5961,7 +6101,8 @@ def make_app(state: SystemState, robot_worker: RobotWorker) -> tornado.web.Appli
             (r"/api/calib/overlay", CalibOverlayApiHandler),
             (r"/api/calib/camera", CameraCalibApiHandler),
             (r"/api/calib/handeye", HandEyeCalibApiHandler),
-            (r"/api/rack", RackApiHandler),
+            (r"/api/rack", RackApiHandler, {"default_profile": "rack"}),
+            (r"/api/well-plate", RackApiHandler, {"default_profile": "well_plate"}),
             (r"/api/benchmark", BenchmarkApiHandler),
             (r"/api/benchmark/export", BenchmarkExportHandler),
         ],

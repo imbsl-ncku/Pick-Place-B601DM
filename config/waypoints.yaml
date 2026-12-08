@@ -72,9 +72,111 @@ rack_picking:
     size_m: 0.02
     avg_frames: 8
   scan_ready_pose:
+    x: 0.2752
+    y: 0.144
+    z: 0.3208
+    roll: 0.1116
+    pitch: -0.0284
+    yaw: 0.0055
+    duration: 4.0
+  approach_rpy:
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+  offsets:
+    dx_pre_m: -0.145
+    dy_m: -0.008
+    slide_x_m: 0.07
+    lift_z_m: 0.02
+  gripper:
+    open_m: 0.075
+    close_force_nm: 0.3
+  durations:
+    move_to_pregrasp_s: 3.0
+    slide_in_s: 1.0
+    lift_z_s: 0.8
+    slide_out_s: 1.0
+  seed_joints:
+  - 0.97389
+  - -0.8203
+  - -0.51662
+  - -0.35779
+  - 0.96691
+  - 0.06807
+  floors:
+  - name: Floor 1
+    dz_m: -0.009
+    enabled: false
+  - name: Floor 2
+    dz_m: -0.047
+    enabled: false
+  - name: Floor 3
+    dz_m: -0.092
+    enabled: false
+  - name: Floor 1.2
+    dz_m: -0.011
+    enabled: true
+  - name: Floor 2.2
+    dz_m: -0.047
+    enabled: false
+  - name: Floor 3.2
+    dz_m: -0.092
+    enabled: false
+  post_retreat_waypoints:
+  - duration: 2
+    gripper: null
+    gripper_force: null
+    gripper_open_m: null
+    joints:
+    - 0.355
+    - -0.4885
+    - -0.4828
+    - -0.0463
+    - 0.3645
+    - 0.0257
+  - duration: 2
+    gripper: null
+    gripper_force: null
+    gripper_open_m: null
+    joints:
+    - -0.8238
+    - -1.3975
+    - -0.4847
+    - -0.9859
+    - -0.7757
+    - -0.1322
+  - duration: 2
+    gripper: open
+    gripper_force: null
+    gripper_open_m: 0.07
+    joints:
+    - -0.8322
+    - -1.4235
+    - -0.4789
+    - -0.9478
+    - -0.8062
+    - -0.1539
+  - duration: 2
+    gripper: null
+    gripper_force: null
+    gripper_open_m: null
+    joints:
+    - -0.8322
+    - -1.3102
+    - -0.4793
+    - -0.9932
+    - -0.783
+    - -0.0704
+well_plate_picking:
+  marker:
+    dict_id: 20
+    marker_id: 2
+    size_m: 0.02
+    avg_frames: 10
+  scan_ready_pose:
     x: 0.2741
     y: 0.0703
-    z: 0.2754
+    z: 0.32
     roll: 0.0856
     pitch: -0.0259
     yaw: -0.0224
@@ -84,43 +186,34 @@ rack_picking:
     pitch: 0.0
     yaw: 0.0
   offsets:
-    dx_pre_m: -0.145
-    dy_m: -0.011
-    slide_x_m: 0.08
-    lift_z_m: 0.0117
+    dx_pre_m: -0.1989
+    dy_m: -0.0095
+    slide_x_m: 0.1
+    lift_z_m: 0.02
   gripper:
-    open_m: 0.07
-    close_force_nm: 0.3
+    open_m: 0.096
+    close_force_nm: 0.7
   durations:
     move_to_pregrasp_s: 3.0
-    slide_in_s: 1.5
-    lift_z_s: 0.4
-    slide_out_s: 1.2
+    slide_in_s: 2.5
+    lift_z_s: 1.6
+    slide_out_s: 3.0
   seed_joints:
-  - 0.45379
-  - -1.25838
-  - -0.19722
-  - -1.21824
-  - 0.49567
-  - -0.0192
+  - 1.20602
+  - -0.84299
+  - -0.37176
+  - -0.67893
+  - 1.20602
+  - -0.06807
   floors:
   - name: Floor 1
-    dz_m: 0.001
-    enabled: true
-  - name: Floor 2
-    dz_m: -0.032
-    enabled: true
-  - name: Floor 3
-    dz_m: -0.057
-    enabled: true
-  - name: Floor 4
-    dz_m: -0.087
+    dz_m: -0.053
     enabled: true
   post_retreat_waypoints:
-  - duration: 1.5
+  - duration: 3
     gripper: open
     gripper_force: null
-    gripper_open_m: 0.08
+    gripper_open_m: 0.096
     joints:
     - 1.34041
     - -0.65275

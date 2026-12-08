@@ -1425,7 +1425,8 @@
     <div class="nav-tabs">
       <button class="tab-btn active" onclick="switchTab('station')">Visual Grasping</button>
       <button class="tab-btn" onclick="switchTab('fixed-motion')">Fixed Motion</button>
-      <button class="tab-btn" onclick="switchTab('rack-picking')">Rack Picking (ArUco)</button>
+      <button class="tab-btn" onclick="switchTab('rack-picking')">Petri Dish Picking</button>
+      <button class="tab-btn" onclick="switchTab('well-plate')">Well Plate Picking</button>
       <button class="tab-btn" onclick="switchTab('waypoints')">Waypoints Editor</button>
       <button class="tab-btn" onclick="switchTab('teach')">Teach &amp; Record</button>
       <button class="tab-btn" onclick="switchTab('settings')">Settings</button>
@@ -2237,6 +2238,9 @@
               <button id="btn-export-teach-rack" class="btn-main" style="width: 100%; font-size: 0.84rem; padding: 9px; background: rgba(16, 185, 129, 0.14); color: #34d399; border-color: rgba(16, 185, 129, 0.35); font-weight: 600;" onclick="commitTeachWaypoints('rack_post_retreat')">
                 Add to Rack Post-Retreat Waypoints
               </button>
+              <button id="btn-export-teach-well-plate" class="btn-main" style="width: 100%; font-size: 0.84rem; padding: 9px; background: rgba(56, 189, 248, 0.14); color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); font-weight: 600;" onclick="commitTeachWaypoints('well_plate_post_retreat')">
+                Add to Well Plate Post-Retreat Waypoints
+              </button>
             </div>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
               <button class="btn-main" style="font-size: 0.82rem; padding: 8px;" onclick="commitTeachWaypoints('ready_pose')">
@@ -2412,6 +2416,171 @@
               <button type="button" id="btn-start-rack" class="btn-main btn-primary" style="padding:10px; font-weight:700;" onclick="startRackExecution()">START RACK PICKING</button>
               <button type="button" id="btn-step-rack" class="btn-main" style="display:none; padding:10px; background:rgba(245,158,11,0.18); color:#fbbf24; border-color:#f59e0b; font-weight:700;" onclick="stepRackExecution()">NEXT STEP</button>
               <button type="button" id="btn-rack-safe-home" class="btn-main btn-home" style="padding:10px 14px; font-weight:700;" onclick="safeHome()" title="Release gripper and return smoothly to Safe Home (joint zero) pose">Safe Home</button>
+              <button type="button" class="btn-main btn-danger" style="padding:10px 14px; font-weight:700;" onclick="emergencyStop()">E-STOP</button>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB: WELL PLATE PICKING (APRILTAG 36H11 ID 2 OPTION B) -->
+    <div id="tab-well-plate" class="tab-content">
+      <div class="dashboard" style="grid-template-columns: 1.05fr 1.25fr; align-items: start; gap: 16px;">
+
+        <!-- LEFT COLUMN: Live AprilTag Feed, Scan Ready Pose, Offsets & Gripper -->
+        <div style="display: flex; flex-direction: column; gap: 16px;">
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title" style="color: #34d399;">
+              <span>APRILTAG 36H11 WELL PLATE SCANNER</span>
+              <span id="wp-rack-marker-status-badge" class="status-badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;">NO MARKER</span>
+            </div>
+            <div style="position: relative; border-radius: var(--radius-md); overflow: hidden; background: #000; border: 1px solid var(--card-border); margin-bottom: 10px;">
+              <img src="/video_feed" style="width: 100%; height: auto; display: block; aspect-ratio: 16/9; object-fit: contain;" alt="Well Plate AprilTag Feed" />
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; background: var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius: var(--radius-sm); padding: 8px 10px; font-family:var(--font-mono); font-size: 0.78rem;">
+              <span id="wp-rack-marker-xyz-text" style="color: var(--cyan);">Marker Base XYZ: Not scanned</span>
+              <button type="button" id="btn-wp-rack-scan" class="btn-sm btn-primary" onclick="scanRackMarker(true, 'well_plate')">Move to Scan Pose &amp; Scan ID 2</button>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">
+              <span>SCAN READY POSE &amp; MARKER PARAMS</span>
+              <button type="button" class="btn-sm" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35);" onclick="captureRackScanReadyPose('well_plate')">Capture Live Pose</button>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:8px; margin-bottom:8px;">
+              <div><label class="wp-inline-label">Dict ID (20=36h11)</label><input type="number" id="wp-rack-marker-dict" value="20" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Marker ID</label><input type="number" id="wp-rack-marker-id" value="2" min="0" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Size (mm)</label><input type="number" id="wp-rack-marker-size-mm" value="20" step="1" min="5" max="300" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Avg Frames</label><input type="number" id="wp-rack-marker-avg" value="8" min="1" max="30" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:8px; margin-bottom:8px;">
+              <div><label class="wp-inline-label">Scan X (m)</label><input type="number" id="wp-rack-scan-x" step="0.005" value="0.25" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Scan Y (m)</label><input type="number" id="wp-rack-scan-y" step="0.005" value="0.00" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Scan Z (m)</label><input type="number" id="wp-rack-scan-z" step="0.005" value="0.33" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Duration (s)</label><input type="number" id="wp-rack-scan-dur" step="0.1" min="0.2" value="3.0" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px;">
+              <div><label class="wp-inline-label">Scan Roll (rad)</label><input type="number" id="wp-rack-scan-roll" step="0.05" value="0.00" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Scan Pitch (rad)</label><input type="number" id="wp-rack-scan-pitch" step="0.05" value="0.70" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Scan Yaw (rad)</label><input type="number" id="wp-rack-scan-yaw" step="0.05" value="0.00" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title">
+              <span>MARKER OFFSETS, LOCKED RPY &amp; SEED</span>
+              <button type="button" class="btn-sm" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35);" onclick="computeRackOffsetFromLive('xy_pregrasp', 0, 'well_plate')">Set XY from Live Arm</button>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:8px; margin-bottom:8px;">
+              <div><label class="wp-inline-label">Pregrasp dx (m)</label><input type="number" id="wp-rack-dx-pre" step="0.002" value="-0.080" class="form-input" onchange="onRackGeometryChange('well_plate')"></div>
+              <div><label class="wp-inline-label">Offset dy (m)</label><input type="number" id="wp-rack-dy" step="0.002" value="0.000" class="form-input" onchange="onRackGeometryChange('well_plate')"></div>
+              <div><label class="wp-inline-label">+X Slide to Grasp (m)</label><input type="number" id="wp-rack-slide-x" step="0.002" value="0.080" class="form-input" onchange="onRackGeometryChange('well_plate')"></div>
+              <div><label class="wp-inline-label">Retreat Lift Z (m)</label><input type="number" id="wp-rack-lift-z" step="0.001" min="0" max="0.080" value="0.005" class="form-input" onchange="onRackGeometryChange('well_plate')"></div>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin-bottom:6px;">
+              <div><label class="wp-inline-label">Fixed Roll (rad)</label><input type="number" id="wp-rack-rpy-roll" step="0.01" value="0.00" class="form-input" onchange="onRackGeometryChange('well_plate')"></div>
+              <div><label class="wp-inline-label">Fixed Pitch (rad)</label><input type="number" id="wp-rack-rpy-pitch" step="0.01" value="0.00" class="form-input" onchange="onRackGeometryChange('well_plate')"></div>
+              <div><label class="wp-inline-label">Fixed Yaw (rad)</label><input type="number" id="wp-rack-rpy-yaw" step="0.01" value="0.00" class="form-input" onchange="onRackGeometryChange('well_plate')"></div>
+            </div>
+            <div style="font-size:0.72rem; color:var(--text-faint); margin-bottom:8px;">
+              Pregrasp enters straight +X to Grasp, lifts +Z by Retreat Lift Z, then pulls straight -X to Retreat at Z + Lift Z. Keep Roll=0, Pitch=0 for table-parallel jaw entry.
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin-bottom:10px;">
+              <div><label class="wp-inline-label">Open (mm)</label><input type="number" id="wp-rack-open-mm" step="1" min="0" max="96" value="80" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Force (Nm)</label><input type="number" id="wp-rack-close-force" step="0.05" min="0.05" max="2.0" value="0.40" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">To Pre (s)</label><input type="number" id="wp-rack-dur-pre" step="0.1" min="0.2" value="2.5" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Slide +X (s)</label><input type="number" id="wp-rack-dur-in" step="0.1" min="0.2" value="1.8" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Lift Z (s)</label><input type="number" id="wp-rack-dur-lift" step="0.1" min="0.2" value="0.8" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+              <div><label class="wp-inline-label">Slide -X (s)</label><input type="number" id="wp-rack-dur-out" step="0.1" min="0.2" value="1.8" class="form-input" onchange="saveRackConfig(false, 'well_plate')"></div>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+              <label class="wp-inline-label" style="margin:0;">IK Branch Seed Joints (deg):</label>
+              <button type="button" class="btn-sm" style="padding:2px 8px; font-size:0.72rem; background:rgba(167,139,250,0.16); color:#c4b5fd; border:1px solid rgba(167,139,250,0.35);" onclick="captureRackSeedFromLive('well_plate')">Capture Live Seed</button>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(6, 1fr); gap:5px;">
+              <input type="number" id="wp-rack-seed-0" step="0.5" class="form-input" onchange="onRackGeometryChange('well_plate')">
+              <input type="number" id="wp-rack-seed-1" step="0.5" class="form-input" onchange="onRackGeometryChange('well_plate')">
+              <input type="number" id="wp-rack-seed-2" step="0.5" class="form-input" onchange="onRackGeometryChange('well_plate')">
+              <input type="number" id="wp-rack-seed-3" step="0.5" class="form-input" onchange="onRackGeometryChange('well_plate')">
+              <input type="number" id="wp-rack-seed-4" step="0.5" class="form-input" onchange="onRackGeometryChange('well_plate')">
+              <input type="number" id="wp-rack-seed-5" step="0.5" class="form-input" onchange="onRackGeometryChange('well_plate')">
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: Floors Z-Offsets, Post-Retreat Waypoints & Execution Deck -->
+        <div style="display: flex; flex-direction: column; gap: 16px;">
+
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title" style="color: #38bdf8;">
+              <span>WELL PLATE FLOORS (Z OFFSET FROM MARKER) &amp; OPTION B PLAN</span>
+              <div style="display:flex; gap:6px;">
+                <button type="button" class="btn-sm" style="background: var(--card-bg-elevated); color: var(--text); border:1px solid var(--card-border);" onclick="addRackFloor('well_plate')">+ Add Floor</button>
+                <button type="button" class="btn-sm btn-primary" onclick="saveRackConfig(true, 'well_plate')">Save Well Plate Config</button>
+              </div>
+            </div>
+            <div id="wp-rack-floors-list" style="display:flex; flex-direction:column; gap:8px; max-height:320px; overflow-y:auto; padding-right:4px;"></div>
+          </div>
+
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title" style="color: #a78bfa;">
+              <span>POST-RETREAT WAYPOINTS (JOINT SPACE TRANSFER / PLACE)</span>
+              <span id="wp-rack-post-retreat-count" style="font-size:0.78rem; color:var(--text-muted); font-family:var(--font-mono);">0 waypoints</span>
+            </div>
+            <div id="wp-rack-post-retreat-list" class="wps-table-container" style="max-height:240px;"></div>
+            <div class="wp-form-box" style="margin-top:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <span class="wp-form-title" style="margin:0;">+ Add Post-Retreat Joint Waypoint</span>
+                <button type="button" class="btn-sm" style="background:rgba(16,185,129,0.16); color:#34d399; border:1px solid rgba(16,185,129,0.35); font-weight:600;" onclick="captureLiveArmPoseToRackPostRetreat('well_plate')">Capture Arm Pose (Joints)</button>
+              </div>
+              <div style="display:grid; grid-template-columns: repeat(6, 1fr); gap:6px;">
+                <div><label class="wp-inline-label">J1 (deg)</label><input type="number" id="wp-rack-pr-j1" step="0.5" value="0.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J2 (deg)</label><input type="number" id="wp-rack-pr-j2" step="0.5" value="-30.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J3 (deg)</label><input type="number" id="wp-rack-pr-j3" step="0.5" value="-40.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J4 (deg)</label><input type="number" id="wp-rack-pr-j4" step="0.5" value="0.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J5 (deg)</label><input type="number" id="wp-rack-pr-j5" step="0.5" value="30.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J6 (deg)</label><input type="number" id="wp-rack-pr-j6" step="0.5" value="0.0" class="form-input"></div>
+              </div>
+              <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px; margin-top:8px; align-items:end;">
+                <div><label class="wp-inline-label">Duration (s)</label><input type="number" id="wp-rack-pr-dur" step="0.1" min="0.2" value="2.0" class="form-input"></div>
+                <div>
+                  <label class="wp-inline-label">Gripper</label>
+                  <select id="wp-rack-pr-grip" class="form-input" onchange="toggleRackPrGripFields('well_plate')">
+                    <option value="">None</option>
+                    <option value="open">Open (Custom Width)</option>
+                    <option value="close">Close (Force)</option>
+                  </select>
+                </div>
+                <div id="wp-rack-pr-force-box" style="display:none;"><label class="wp-inline-label">Force (Nm)</label><input type="number" id="wp-rack-pr-force" step="0.05" min="0.05" max="2.0" value="0.4" class="form-input"></div>
+                <div id="wp-rack-pr-open-box" style="display:none;"><label class="wp-inline-label">Open (mm)</label><input type="number" id="wp-rack-pr-open-mm" step="1" min="0" max="96" value="80" class="form-input"></div>
+              </div>
+              <div style="margin-top:10px; display:flex; justify-content:flex-end;">
+                <button type="button" class="btn-sm btn-primary" onclick="addRackPostRetreatWp('well_plate')">+ Append Post-Retreat WP</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title" style="color: #fbbf24;">
+              <span>WELL PLATE EXECUTION CONTROL DECK</span>
+              <span id="wp-rack-motion-status-badge" class="status-badge" style="background:rgba(255,255,255,0.08); color:var(--text-muted);">IDLE</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px; background:var(--surface-inset); padding:10px 12px; border-radius:var(--radius-sm); border:1px solid var(--card-border-subtle);">
+              <div style="display:flex; gap:14px; align-items:center;">
+                <label style="display:flex; align-items:center; gap:5px; font-size:0.82rem; cursor:pointer;"><input type="radio" name="wp-rack-exec-mode" value="all" checked onchange="updateRackExecMode('well_plate')"> Run Checked Floors</label>
+                <label style="display:flex; align-items:center; gap:5px; font-size:0.82rem; cursor:pointer;"><input type="radio" name="wp-rack-exec-mode" value="step" onchange="updateRackExecMode('well_plate')"> Step Mode</label>
+              </div>
+              <label style="display:flex; align-items:center; gap:6px; font-size:0.80rem; color:var(--text-muted); cursor:pointer;">
+                <input type="checkbox" id="wp-rack-scan-before-run" checked> Scan AprilTag Before Execute
+              </label>
+            </div>
+            <div id="wp-rack-status-detail-text" style="font-size:0.78rem; font-family:var(--font-mono); color:var(--text-muted); margin-bottom:10px; background:rgba(0,0,0,0.22); padding:6px 10px; border-radius:4px;">Idle</div>
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap:8px;">
+              <button type="button" id="btn-start-wp-rack" class="btn-main btn-primary" style="padding:10px; font-weight:700;" onclick="startRackExecution(null, 'well_plate')">START WELL PLATE PICKING</button>
+              <button type="button" id="btn-step-wp-rack" class="btn-main" style="display:none; padding:10px; background:rgba(245,158,11,0.18); color:#fbbf24; border-color:#f59e0b; font-weight:700;" onclick="stepRackExecution('well_plate')">NEXT STEP</button>
+              <button type="button" id="btn-well-plate-safe-home" class="btn-main btn-home" style="padding:10px 14px; font-weight:700;" onclick="safeHome()" title="Release gripper and return smoothly to Safe Home (joint zero) pose">Safe Home</button>
               <button type="button" class="btn-main btn-danger" style="padding:10px 14px; font-weight:700;" onclick="emergencyStop()">E-STOP</button>
             </div>
           </div>
@@ -3092,7 +3261,9 @@
       if (tabId === 'fixed-motion') {
         loadFixedWaypoints();
       } else if (tabId === 'rack-picking') {
-        loadRackPicking();
+        loadRackPicking('rack');
+      } else if (tabId === 'well-plate') {
+        loadRackPicking('well_plate');
       } else if (tabId === 'waypoints') {
         loadWaypoints();
       } else if (tabId === 'config') {
@@ -3598,45 +3769,52 @@
           fixedStartBtn.disabled = (data.status === 'executing' || !data.robot_enabled);
         }
 
-        // Update Rack Picking Telemetry
-        const rackMarkerBadge = document.getElementById('rack-marker-status-badge');
-        const rackMarkerText = document.getElementById('rack-marker-xyz-text');
-        const rackDetailEl = document.getElementById('rack-status-detail-text');
-        const rackBadgeEl = document.getElementById('rack-motion-status-badge');
-        const rackStepBtn = document.getElementById('btn-step-rack');
-        const rackStartBtn = document.getElementById('btn-start-rack');
-        if (rackMarkerBadge) {
-          if (data.rack_marker_detected && Array.isArray(data.rack_marker_xyz)) {
-            rackMarkerBadge.innerText = 'MARKER LOCKED';
-            rackMarkerBadge.className = 'status-badge status-live';
-          } else {
-            rackMarkerBadge.innerText = 'NO MARKER';
-            rackMarkerBadge.className = 'status-badge';
+        // Update Petri Dish Rack & Well Plate Picking Telemetry
+        for (const [mDetKey, mXyzKey, pfx, detailPfx] of [
+          ['rack_marker_detected', 'rack_marker_xyz', 'rack', 'Rack Pick'],
+          ['well_plate_marker_detected', 'well_plate_marker_xyz', 'wp-rack', 'Well Plate'],
+        ]) {
+          const mBadge = document.getElementById(`${pfx}-marker-status-badge`);
+          const mText = document.getElementById(`${pfx}-marker-xyz-text`);
+          const rDetailEl = document.getElementById(`${pfx}-status-detail-text`);
+          const rBadgeEl = document.getElementById(`${pfx}-motion-status-badge`);
+          const rStepBtn = document.getElementById(`btn-step-${pfx}`);
+          const rStartBtn = document.getElementById(`btn-start-${pfx}`);
+          const detFlag = Boolean(data[mDetKey]);
+          const detXyz = data[mXyzKey];
+          if (mBadge) {
+            if (detFlag && Array.isArray(detXyz)) {
+              mBadge.innerText = 'MARKER LOCKED';
+              mBadge.className = 'status-badge status-live';
+            } else {
+              mBadge.innerText = 'NO MARKER';
+              mBadge.className = 'status-badge';
+            }
           }
-        }
-        if (rackMarkerText && Array.isArray(data.rack_marker_xyz) && data.rack_marker_xyz.length === 3) {
-          rackMarkerText.innerText = `Marker Base XYZ: (${Number(data.rack_marker_xyz[0]).toFixed(4)}, ${Number(data.rack_marker_xyz[1]).toFixed(4)}, ${Number(data.rack_marker_xyz[2]).toFixed(4)} m)`;
-        }
-        if (rackDetailEl && data.status_detail && (data.status_detail.startsWith('Rack Pick') || data.status_detail.startsWith('Emergency Stop') || data.status_detail.includes('Safe Hom') || /\(\d+\/[45]\)/.test(data.status_detail))) {
-          rackDetailEl.innerText = data.status_detail;
-        }
-        if (rackBadgeEl) {
-          if (data.status === 'executing') {
-            rackBadgeEl.innerText = 'EXECUTING';
-            rackBadgeEl.className = 'status-badge status-live';
-          } else if (data.status === 'waiting_step') {
-            rackBadgeEl.innerText = 'WAITING STEP';
-            rackBadgeEl.className = 'status-badge status-paused';
-          } else {
-            rackBadgeEl.innerText = 'IDLE';
-            rackBadgeEl.className = 'status-badge';
+          if (mText && Array.isArray(detXyz) && detXyz.length === 3) {
+            mText.innerText = `Marker Base XYZ: (${Number(detXyz[0]).toFixed(4)}, ${Number(detXyz[1]).toFixed(4)}, ${Number(detXyz[2]).toFixed(4)} m)`;
           }
-        }
-        if (rackStepBtn) {
-          rackStepBtn.style.animation = (data.status === 'waiting_step') ? 'pulse 1.2s infinite' : 'none';
-        }
-        if (rackStartBtn) {
-          rackStartBtn.disabled = (data.status === 'executing' || !data.robot_enabled);
+          if (rDetailEl && data.status_detail && (data.status_detail.startsWith(detailPfx) || data.status_detail.startsWith('Emergency Stop') || data.status_detail.includes('Safe Hom'))) {
+            rDetailEl.innerText = data.status_detail;
+          }
+          if (rBadgeEl) {
+            if (data.status === 'executing') {
+              rBadgeEl.innerText = 'EXECUTING';
+              rBadgeEl.className = 'status-badge status-live';
+            } else if (data.status === 'waiting_step') {
+              rBadgeEl.innerText = 'WAITING STEP';
+              rBadgeEl.className = 'status-badge status-paused';
+            } else {
+              rBadgeEl.innerText = 'IDLE';
+              rBadgeEl.className = 'status-badge';
+            }
+          }
+          if (rStepBtn) {
+            rStepBtn.style.animation = (data.status === 'waiting_step') ? 'pulse 1.2s infinite' : 'none';
+          }
+          if (rStartBtn) {
+            rStartBtn.disabled = (data.status === 'executing' || !data.robot_enabled);
+          }
         }
 
         // Render Console Logs
@@ -6555,7 +6733,10 @@
             loadFixedWaypoints();
           }
           if (target === 'rack_post_retreat') {
-            loadRackPicking();
+            loadRackPicking('rack');
+          }
+          if (target === 'well_plate_post_retreat') {
+            loadRackPicking('well_plate');
           }
           if (target === 'ready_pose') {
             loadConfiguration();
@@ -7241,213 +7422,268 @@
     }
 
     // --------------------------------------------------------------------------
-    // RACK PICKING (APRILTAG 36H11 OPTION B) LOGIC
+    // RACK & WELL PLATE PICKING (APRILTAG 36H11 OPTION B) SHARED LOGIC
     // --------------------------------------------------------------------------
+    const RACK_PROFILES = {
+      rack: {
+        api: '/api/rack',
+        cfgKey: 'rack_picking',
+        prefix: 'rack',
+        label: 'Rack Picking',
+        defaultMarkerId: 0,
+        config: null,
+        plan: null,
+        markerXyz: null,
+        editingIdx: null,
+        editingBackup: null,
+      },
+      well_plate: {
+        api: '/api/well-plate',
+        cfgKey: 'well_plate_picking',
+        prefix: 'wp-rack',
+        label: 'Well Plate Picking',
+        defaultMarkerId: 2,
+        config: null,
+        plan: null,
+        markerXyz: null,
+        editingIdx: null,
+        editingBackup: null,
+      },
+    };
     let currentRackConfig = null;
     let currentRackPlan = null;
     let currentRackMarkerXyz = null;
-    let editingRackPrIdx = null;
-    let editingRackPrBackup = null;
 
-    function _populateRackForm(rc) {
-      if (!rc) return;
-      const setV = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = v; };
-      const m = rc.marker || {};
-      setV('rack-marker-dict', m.dict_id ?? 20);
-      setV('rack-marker-id', m.marker_id ?? 0);
-      setV('rack-marker-size-mm', Math.round((Number(m.size_m ?? 0.020)) * 1000));
-      setV('rack-marker-avg', m.avg_frames ?? 8);
-
-      const sr = rc.scan_ready_pose || {};
-      setV('rack-scan-x', sr.x ?? 0.25);
-      setV('rack-scan-y', sr.y ?? 0.0);
-      setV('rack-scan-z', sr.z ?? 0.33);
-      setV('rack-scan-roll', sr.roll ?? 0.0);
-      setV('rack-scan-pitch', sr.pitch ?? 0.7);
-      setV('rack-scan-yaw', sr.yaw ?? 0.0);
-      setV('rack-scan-dur', sr.duration ?? 3.0);
-
-      const off = rc.offsets || {};
-      setV('rack-dx-pre', off.dx_pre_m ?? -0.080);
-      setV('rack-dy', off.dy_m ?? 0.0);
-      setV('rack-slide-x', off.slide_x_m ?? 0.080);
-      setV('rack-lift-z', off.lift_z_m ?? 0.005);
-
-      const rpy = rc.approach_rpy || {};
-      setV('rack-rpy-roll', rpy.roll ?? 0.0);
-      setV('rack-rpy-pitch', rpy.pitch ?? 0.0);
-      setV('rack-rpy-yaw', rpy.yaw ?? 0.0);
-
-      const grp = rc.gripper || {};
-      setV('rack-open-mm', Math.round((Number(grp.open_m ?? 0.080)) * 1000));
-      setV('rack-close-force', grp.close_force_nm ?? 0.40);
-
-      const dur = rc.durations || {};
-      setV('rack-dur-pre', dur.move_to_pregrasp_s ?? 2.5);
-      setV('rack-dur-in', dur.slide_in_s ?? 1.8);
-      setV('rack-dur-lift', dur.lift_z_s ?? 0.8);
-      setV('rack-dur-out', dur.slide_out_s ?? 1.8);
-
-      const sj = rc.seed_joints || [0.8482, -1.2741, -0.4555, -0.8186, 0.8482, 0.0];
-      for (let i = 0; i < 6; i++) {
-        setV(`rack-seed-${i}`, _radToDegStr(sj[i] ?? 0.0, 1));
+    function _getRackState(profile = 'rack') {
+      return RACK_PROFILES[profile === 'well_plate' ? 'well_plate' : 'rack'];
+    }
+    function _syncRackAliases(profile) {
+      if (profile === 'rack' || profile === undefined) {
+        const st = RACK_PROFILES.rack;
+        currentRackConfig = st.config;
+        currentRackPlan = st.plan;
+        currentRackMarkerXyz = st.markerXyz;
       }
     }
 
-    function _collectRackConfigFromDom() {
-      const numV = (id, fb) => {
-        const el = document.getElementById(id);
+    function _populateRackForm(rc, profile = 'rack') {
+      if (!rc) return;
+      const st = _getRackState(profile);
+      const p = st.prefix;
+      const setV = (suffix, v) => { const el = document.getElementById(`${p}-${suffix}`); if (el && v !== undefined && v !== null) el.value = v; };
+      const m = rc.marker || {};
+      const mid = m.marker_id ?? st.defaultMarkerId;
+      setV('marker-dict', m.dict_id ?? 20);
+      setV('marker-id', mid);
+      setV('marker-size-mm', Math.round((Number(m.size_m ?? 0.020)) * 1000));
+      setV('marker-avg', m.avg_frames ?? 8);
+
+      const scanBtn = document.getElementById(`btn-${p}-scan`);
+      if (scanBtn) scanBtn.innerText = `Move to Scan Pose & Scan ID ${mid}`;
+
+      const sr = rc.scan_ready_pose || {};
+      setV('scan-x', sr.x ?? 0.25);
+      setV('scan-y', sr.y ?? 0.0);
+      setV('scan-z', sr.z ?? 0.33);
+      setV('scan-roll', sr.roll ?? 0.0);
+      setV('scan-pitch', sr.pitch ?? 0.7);
+      setV('scan-yaw', sr.yaw ?? 0.0);
+      setV('scan-dur', sr.duration ?? 3.0);
+
+      const off = rc.offsets || {};
+      setV('dx-pre', off.dx_pre_m ?? -0.080);
+      setV('dy', off.dy_m ?? 0.0);
+      setV('slide-x', off.slide_x_m ?? 0.080);
+      setV('lift-z', off.lift_z_m ?? 0.005);
+
+      const rpy = rc.approach_rpy || {};
+      setV('rpy-roll', rpy.roll ?? 0.0);
+      setV('rpy-pitch', rpy.pitch ?? 0.0);
+      setV('rpy-yaw', rpy.yaw ?? 0.0);
+
+      const grp = rc.gripper || {};
+      setV('open-mm', Math.round((Number(grp.open_m ?? 0.080)) * 1000));
+      setV('close-force', grp.close_force_nm ?? 0.40);
+
+      const dur = rc.durations || {};
+      setV('dur-pre', dur.move_to_pregrasp_s ?? 2.5);
+      setV('dur-in', dur.slide_in_s ?? 1.8);
+      setV('dur-lift', dur.lift_z_s ?? 0.8);
+      setV('dur-out', dur.slide_out_s ?? 1.8);
+
+      const sj = rc.seed_joints || [0.8482, -1.2741, -0.4555, -0.8186, 0.8482, 0.0];
+      for (let i = 0; i < 6; i++) {
+        setV(`seed-${i}`, _radToDegStr(sj[i] ?? 0.0, 1));
+      }
+    }
+
+    function _collectRackConfigFromDom(profile = 'rack') {
+      const st = _getRackState(profile);
+      const p = st.prefix;
+      const numV = (suffix, fb) => {
+        const el = document.getElementById(`${p}-${suffix}`);
         const v = el ? parseFloat(el.value) : NaN;
         return Number.isFinite(v) ? v : fb;
       };
-      const base = currentRackConfig ? JSON.parse(JSON.stringify(currentRackConfig)) : {};
+      const base = st.config ? JSON.parse(JSON.stringify(st.config)) : {};
       base.marker = {
-        dict_id: Math.round(numV('rack-marker-dict', 20)),
-        marker_id: Math.max(0, Math.round(numV('rack-marker-id', 0))),
-        size_m: Math.max(0.005, numV('rack-marker-size-mm', 20) / 1000.0),
-        avg_frames: Math.max(1, Math.min(30, Math.round(numV('rack-marker-avg', 8)))),
+        dict_id: Math.round(numV('marker-dict', 20)),
+        marker_id: Math.max(0, Math.round(numV('marker-id', st.defaultMarkerId))),
+        size_m: Math.max(0.005, numV('marker-size-mm', 20) / 1000.0),
+        avg_frames: Math.max(1, Math.min(30, Math.round(numV('marker-avg', 8)))),
       };
       base.scan_ready_pose = {
-        x: numV('rack-scan-x', 0.25),
-        y: numV('rack-scan-y', 0.0),
-        z: numV('rack-scan-z', 0.33),
-        roll: numV('rack-scan-roll', 0.0),
-        pitch: numV('rack-scan-pitch', 0.7),
-        yaw: numV('rack-scan-yaw', 0.0),
-        duration: Math.max(0.2, numV('rack-scan-dur', 3.0)),
+        x: numV('scan-x', 0.25),
+        y: numV('scan-y', 0.0),
+        z: numV('scan-z', 0.33),
+        roll: numV('scan-roll', 0.0),
+        pitch: numV('scan-pitch', 0.7),
+        yaw: numV('scan-yaw', 0.0),
+        duration: Math.max(0.2, numV('scan-dur', 3.0)),
       };
       base.offsets = {
-        dx_pre_m: numV('rack-dx-pre', -0.080),
-        dy_m: numV('rack-dy', 0.0),
-        slide_x_m: numV('rack-slide-x', 0.080),
-        lift_z_m: Math.min(0.080, Math.max(0.0, numV('rack-lift-z', 0.005))),
+        dx_pre_m: numV('dx-pre', -0.080),
+        dy_m: numV('dy', 0.0),
+        slide_x_m: numV('slide-x', 0.080),
+        lift_z_m: Math.min(0.080, Math.max(0.0, numV('lift-z', 0.005))),
       };
       base.approach_rpy = {
-        roll: numV('rack-rpy-roll', 0.0),
-        pitch: numV('rack-rpy-pitch', 0.0),
-        yaw: numV('rack-rpy-yaw', 0.0),
+        roll: numV('rpy-roll', 0.0),
+        pitch: numV('rpy-pitch', 0.0),
+        yaw: numV('rpy-yaw', 0.0),
       };
       base.gripper = {
-        open_m: Math.min(0.096, Math.max(0.0, Math.round(numV('rack-open-mm', 80)) / 1000.0)),
-        close_force_nm: Math.min(2.0, Math.max(0.05, numV('rack-close-force', 0.40))),
+        open_m: Math.min(0.096, Math.max(0.0, Math.round(numV('open-mm', 80)) / 1000.0)),
+        close_force_nm: Math.min(2.0, Math.max(0.05, numV('close-force', 0.40))),
       };
       base.durations = {
-        move_to_pregrasp_s: Math.max(0.2, numV('rack-dur-pre', 2.5)),
-        slide_in_s: Math.max(0.2, numV('rack-dur-in', 1.8)),
-        lift_z_s: Math.max(0.2, numV('rack-dur-lift', 0.8)),
-        slide_out_s: Math.max(0.2, numV('rack-dur-out', 1.8)),
+        move_to_pregrasp_s: Math.max(0.2, numV('dur-pre', 2.5)),
+        slide_in_s: Math.max(0.2, numV('dur-in', 1.8)),
+        lift_z_s: Math.max(0.2, numV('dur-lift', 0.8)),
+        slide_out_s: Math.max(0.2, numV('dur-out', 1.8)),
       };
-      base.seed_joints = [0, 1, 2, 3, 4, 5].map(i => _degToRad(numV(`rack-seed-${i}`, 0.0)));
+      base.seed_joints = [0, 1, 2, 3, 4, 5].map(i => _degToRad(numV(`seed-${i}`, 0.0)));
       base.post_retreat_waypoints = _sanitizeFixedWpsForSave(base.post_retreat_waypoints || []);
       return base;
     }
 
-    async function loadRackPicking() {
+    async function loadRackPicking(profile = 'rack') {
+      const st = _getRackState(profile);
       try {
-        const res = await fetch('/api/rack');
+        const res = await fetch(st.api);
         const data = await res.json();
-        currentRackConfig = data.rack_picking;
-        currentRackPlan = data.computed_floors || null;
-        currentRackMarkerXyz = data.marker_xyz || null;
-        if (currentRackConfig && Array.isArray(data.post_retreat_waypoints_fk)) {
-          currentRackConfig.post_retreat_waypoints.forEach((wp, i) => {
+        st.config = data[st.cfgKey] || data.rack_picking;
+        st.plan = data.computed_floors || null;
+        st.markerXyz = data.marker_xyz || null;
+        if (st.config && Array.isArray(data.post_retreat_waypoints_fk)) {
+          st.config.post_retreat_waypoints.forEach((wp, i) => {
             if (data.post_retreat_waypoints_fk[i]) wp._fk = data.post_retreat_waypoints_fk[i];
           });
         }
-        _populateRackForm(currentRackConfig);
-        renderRackFloorsList();
-        renderRackPostRetreatList();
+        _syncRackAliases(profile);
+        _populateRackForm(st.config, profile);
+        renderRackFloorsList(profile);
+        renderRackPostRetreatList(profile);
       } catch (err) {
-        console.error('Failed to load rack picking config:', err);
+        console.error(`Failed to load ${st.label} config:`, err);
       }
     }
 
-    async function saveRackConfig(persistDisk = true) {
-      const payload = _collectRackConfigFromDom();
+    async function saveRackConfig(persistDisk = true, profile = 'rack') {
+      const st = _getRackState(profile);
+      const payload = _collectRackConfigFromDom(profile);
       try {
-        const res = await fetch('/api/rack', {
+        const res = await fetch(st.api, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ action: 'update', rack_picking: payload, save_to_disk: persistDisk }),
+          body: JSON.stringify({ action: 'update', [st.cfgKey]: payload, save_to_disk: persistDisk }),
         });
         const data = await res.json();
         if (data.success) {
-          currentRackConfig = data.rack_picking;
-          currentRackPlan = data.computed_floors || null;
-          if (currentRackConfig && Array.isArray(data.post_retreat_waypoints_fk)) {
-            currentRackConfig.post_retreat_waypoints.forEach((wp, i) => {
+          st.config = data[st.cfgKey] || data.rack_picking;
+          st.plan = data.computed_floors || null;
+          if (st.config && Array.isArray(data.post_retreat_waypoints_fk)) {
+            st.config.post_retreat_waypoints.forEach((wp, i) => {
               if (data.post_retreat_waypoints_fk[i]) wp._fk = data.post_retreat_waypoints_fk[i];
             });
           }
-          renderRackFloorsList();
-          if (persistDisk) showToast('Rack Picking configuration saved!');
+          _syncRackAliases(profile);
+          renderRackFloorsList(profile);
+          if (persistDisk) showToast(`${st.label} configuration saved!`);
         }
       } catch (err) {
-        showToast('Error saving rack config: ' + err);
+        showToast(`Error saving ${st.label} config: ` + err);
       }
     }
 
-    async function onRackGeometryChange() {
-      await saveRackConfig(false);
+    async function onRackGeometryChange(profile = 'rack') {
+      await saveRackConfig(false, profile);
     }
 
-    async function captureRackScanReadyPose() {
+    async function captureRackScanReadyPose(profile = 'rack') {
+      const st = _getRackState(profile);
+      const p = st.prefix;
       try {
         const res = await fetch('/api/teach/pose');
         const data = await res.json();
         const c = data.cartesian || {};
-        const setV = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = Number(v).toFixed(4); };
-        setV('rack-scan-x', c.x);
-        setV('rack-scan-y', c.y);
-        setV('rack-scan-z', c.z);
-        setV('rack-scan-roll', c.roll);
-        setV('rack-scan-pitch', c.pitch);
-        setV('rack-scan-yaw', c.yaw);
-        await saveRackConfig(true);
-        showToast('Captured live arm pose as Rack Scan Ready Pose!');
+        const setV = (suffix, v) => { const el = document.getElementById(`${p}-${suffix}`); if (el && v !== undefined) el.value = Number(v).toFixed(4); };
+        setV('scan-x', c.x);
+        setV('scan-y', c.y);
+        setV('scan-z', c.z);
+        setV('scan-roll', c.roll);
+        setV('scan-pitch', c.pitch);
+        setV('scan-yaw', c.yaw);
+        await saveRackConfig(true, profile);
+        showToast(`Captured live arm pose as ${st.label} Scan Ready Pose!`);
       } catch (err) {
         showToast('Failed to capture Scan Ready Pose');
       }
     }
 
-    async function captureRackSeedFromLive() {
+    async function captureRackSeedFromLive(profile = 'rack') {
+      const st = _getRackState(profile);
+      const p = st.prefix;
       try {
         const res = await fetch('/api/teach/pose');
         const data = await res.json();
         const degs = data.joints_deg || [0, 0, 0, 0, 0, 0];
         for (let i = 0; i < 6; i++) {
-          const el = document.getElementById(`rack-seed-${i}`);
+          const el = document.getElementById(`${p}-seed-${i}`);
           if (el) el.value = Number(degs[i]).toFixed(1);
         }
-        await saveRackConfig(true);
-        showToast('Captured live joint angles as Rack IK Seed!');
+        await saveRackConfig(true, profile);
+        showToast(`Captured live joint angles as ${st.label} IK Seed!`);
       } catch (err) {
         showToast('Failed to capture live seed joints');
       }
     }
 
-    async function scanRackMarker(moveToReady = true) {
-      await saveRackConfig(false);
+    async function scanRackMarker(moveToReady = true, profile = 'rack') {
+      const st = _getRackState(profile);
+      await saveRackConfig(false, profile);
+      const mid = st.config?.marker?.marker_id ?? st.defaultMarkerId;
       try {
-        const res = await fetch('/api/rack', {
+        const res = await fetch(st.api, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ action: 'scan', move_to_ready: moveToReady }),
         });
         const data = await res.json();
         if (data.success) {
-          showToast('Scanning AprilTag ID 0 at Scan Ready Pose...');
-          setTimeout(loadRackPicking, 900);
+          showToast(`Scanning AprilTag ID ${mid} at Scan Ready Pose...`);
+          setTimeout(() => loadRackPicking(profile), 900);
         }
       } catch (err) {
         showToast('Scan failed: ' + err);
       }
     }
 
-    async function computeRackOffsetFromLive(targetKind, floorIdx = 0) {
-      await saveRackConfig(false);
+    async function computeRackOffsetFromLive(targetKind, floorIdx = 0, profile = 'rack') {
+      const st = _getRackState(profile);
+      await saveRackConfig(false, profile);
       try {
-        const res = await fetch('/api/rack', {
+        const res = await fetch(st.api, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ action: 'compute_offsets_from_live_pose', target: targetKind, floor_index: floorIdx, save_to_disk: true }),
@@ -7457,68 +7693,74 @@
           showToast(data.error || 'Could not compute offset from live pose.');
           return;
         }
-        currentRackConfig = data.rack_picking;
-        currentRackPlan = data.computed_floors || null;
-        _populateRackForm(currentRackConfig);
-        renderRackFloorsList();
+        st.config = data[st.cfgKey] || data.rack_picking;
+        st.plan = data.computed_floors || null;
+        _syncRackAliases(profile);
+        _populateRackForm(st.config, profile);
+        renderRackFloorsList(profile);
         showToast(targetKind === 'floor_z' ? `Updated Floor #${floorIdx + 1} Z offset from live pose!` : 'Updated Pregrasp XY offsets from live pose!');
       } catch (err) {
         showToast('Offset calibration error: ' + err);
       }
     }
 
-    function addRackFloor() {
-      if (!currentRackConfig) return;
-      const floors = currentRackConfig.floors || [];
+    function addRackFloor(profile = 'rack') {
+      const st = _getRackState(profile);
+      if (!st.config) return;
+      const floors = st.config.floors || [];
       const prevDz = floors.length > 0 ? Number(floors[floors.length - 1].dz_m ?? -0.04) : -0.01;
       floors.push({
         name: `Floor ${floors.length + 1}`,
         dz_m: Math.round((prevDz - 0.030) * 10000) / 10000,
         enabled: true,
       });
-      currentRackConfig.floors = floors;
-      renderRackFloorsList();
-      saveRackConfig(true);
+      st.config.floors = floors;
+      renderRackFloorsList(profile);
+      saveRackConfig(true, profile);
     }
 
-    function removeRackFloor(idx) {
-      if (!currentRackConfig || !Array.isArray(currentRackConfig.floors)) return;
-      currentRackConfig.floors.splice(idx, 1);
-      renderRackFloorsList();
-      saveRackConfig(true);
+    function removeRackFloor(idx, profile = 'rack') {
+      const st = _getRackState(profile);
+      if (!st.config || !Array.isArray(st.config.floors)) return;
+      st.config.floors.splice(idx, 1);
+      renderRackFloorsList(profile);
+      saveRackConfig(true, profile);
     }
 
-    function updateRackFloorField(idx, field, val) {
-      if (!currentRackConfig || !currentRackConfig.floors[idx]) return;
+    function updateRackFloorField(idx, field, val, profile = 'rack') {
+      const st = _getRackState(profile);
+      if (!st.config || !st.config.floors[idx]) return;
       if (field === 'dz_m') {
         const f = parseFloat(val);
-        if (Number.isFinite(f)) currentRackConfig.floors[idx].dz_m = f;
+        if (Number.isFinite(f)) st.config.floors[idx].dz_m = f;
       } else if (field === 'enabled') {
-        currentRackConfig.floors[idx].enabled = Boolean(val);
+        st.config.floors[idx].enabled = Boolean(val);
       } else if (field === 'name') {
-        currentRackConfig.floors[idx].name = String(val || `Floor ${idx + 1}`);
+        st.config.floors[idx].name = String(val || `Floor ${idx + 1}`);
       }
-      saveRackConfig(false);
+      saveRackConfig(false, profile);
     }
 
-    function renderRackFloorsList() {
-      const container = document.getElementById('rack-floors-list');
-      if (!container || !currentRackConfig) return;
-      const floors = currentRackConfig.floors || [];
+    function renderRackFloorsList(profile = 'rack') {
+      const st = _getRackState(profile);
+      const container = document.getElementById(`${st.prefix}-floors-list`);
+      if (!container || !st.config) return;
+      const floors = st.config.floors || [];
+      const mid = st.config?.marker?.marker_id ?? st.defaultMarkerId;
       if (floors.length === 0) {
         container.innerHTML = `<div style="text-align:center; padding:18px; color:var(--text-faint); font-size:0.82rem;">No floors configured. Click + Add Floor.</div>`;
         return;
       }
-      const planFloors = (currentRackPlan && Array.isArray(currentRackPlan.floors)) ? currentRackPlan.floors : [];
+      const planFloors = (st.plan && Array.isArray(st.plan.floors)) ? st.plan.floors : [];
       container.innerHTML = floors.map((fl, idx) => {
         const pf = planFloors[idx];
-        let planHtml = `<span style="color:var(--text-faint);">Scan AprilTag #0 to preview XYZ &amp; IK status</span>`;
+        let planHtml = `<span style="color:var(--text-faint);">Scan AprilTag #${mid} to preview XYZ &amp; IK status</span>`;
         if (pf) {
           const pre = pf.pregrasp_pose || {};
           const gr = pf.grasp_pose || {};
           const liftPose = pf.lift_pose || gr;
           const retPose = pf.retreat_pose || pre;
-          const liftMm = Math.round(Number(pf.lift_z_m ?? currentRackConfig?.offsets?.lift_z_m ?? 0) * 1000);
+          const liftMm = Math.round(Number(pf.lift_z_m ?? st.config?.offsets?.lift_z_m ?? 0) * 1000);
           const statusTag = pf.valid
             ? `<span class="wp-badge" style="background:rgba(16,185,129,0.16); color:#34d399;">IK READY</span>`
             : `<span class="wp-badge" style="background:rgba(239,68,68,0.18); color:#f87171;">${pf.error || 'IK INVALID'}</span>`;
@@ -7530,16 +7772,16 @@
         return `
           <div style="background:var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius:6px; padding:8px 10px;">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-              <input type="checkbox" ${fl.enabled ? 'checked' : ''} onchange="updateRackFloorField(${idx}, 'enabled', this.checked)" title="Include this floor">
-              <input type="text" value="${fl.name || `Floor ${idx + 1}`}" onchange="updateRackFloorField(${idx}, 'name', this.value)" style="width:92px; padding:4px 6px; background:var(--bg); color:#fff; border:1px solid var(--card-border); border-radius:4px; font-size:0.80rem; font-weight:600;">
+              <input type="checkbox" ${fl.enabled ? 'checked' : ''} onchange="updateRackFloorField(${idx}, 'enabled', this.checked, '${profile}')" title="Include this floor">
+              <input type="text" value="${fl.name || `Floor ${idx + 1}`}" onchange="updateRackFloorField(${idx}, 'name', this.value, '${profile}')" style="width:92px; padding:4px 6px; background:var(--bg); color:#fff; border:1px solid var(--card-border); border-radius:4px; font-size:0.80rem; font-weight:600;">
               <label style="font-size:0.74rem; color:var(--text-muted);">Z Offset (m):
-                <input type="number" step="0.002" value="${Number(fl.dz_m ?? -0.04).toFixed(3)}" onchange="updateRackFloorField(${idx}, 'dz_m', this.value)" style="width:76px; padding:4px 6px; background:var(--bg); color:#38bdf8; border:1px solid var(--card-border); border-radius:4px; font-family:var(--font-mono); font-size:0.78rem;">
+                <input type="number" step="0.002" value="${Number(fl.dz_m ?? -0.04).toFixed(3)}" onchange="updateRackFloorField(${idx}, 'dz_m', this.value, '${profile}')" style="width:76px; padding:4px 6px; background:var(--bg); color:#38bdf8; border:1px solid var(--card-border); border-radius:4px; font-family:var(--font-mono); font-size:0.78rem;">
               </label>
               <span style="font-size:0.72rem; color:var(--text-faint); font-family:var(--font-mono);">(${mmVal} mm)</span>
               <div style="margin-left:auto; display:flex; gap:5px;">
-                <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(56,189,248,0.14); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);" onclick="computeRackOffsetFromLive('floor_z', ${idx})" title="Set Z offset from current live arm pose">Use Live Z</button>
-                <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.3);" onclick="startRackExecution([${idx}])" title="Run only this floor">Run</button>
-                <button type="button" class="queue-item-remove" onclick="removeRackFloor(${idx})" title="Remove floor">X</button>
+                <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(56,189,248,0.14); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);" onclick="computeRackOffsetFromLive('floor_z', ${idx}, '${profile}')" title="Set Z offset from current live arm pose">Use Live Z</button>
+                <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.3);" onclick="startRackExecution([${idx}], '${profile}')" title="Run only this floor">Run</button>
+                <button type="button" class="queue-item-remove" onclick="removeRackFloor(${idx}, '${profile}')" title="Remove floor">X</button>
               </div>
             </div>
             <div style="font-size:0.72rem; font-family:var(--font-mono); color:var(--text-muted); margin-top:5px;">${planHtml}</div>
@@ -7548,21 +7790,23 @@
       }).join('');
     }
 
-    function toggleRackPrGripFields() {
-      const g = document.getElementById('rack-pr-grip')?.value;
-      const fBox = document.getElementById('rack-pr-force-box');
-      const oBox = document.getElementById('rack-pr-open-box');
+    function toggleRackPrGripFields(profile = 'rack') {
+      const p = _getRackState(profile).prefix;
+      const g = document.getElementById(`${p}-pr-grip`)?.value;
+      const fBox = document.getElementById(`${p}-pr-force-box`);
+      const oBox = document.getElementById(`${p}-pr-open-box`);
       if (fBox) fBox.style.display = (g === 'close') ? 'block' : 'none';
       if (oBox) oBox.style.display = (g === 'open') ? 'block' : 'none';
     }
 
-    async function captureLiveArmPoseToRackPostRetreat() {
+    async function captureLiveArmPoseToRackPostRetreat(profile = 'rack') {
+      const p = _getRackState(profile).prefix;
       try {
         const res = await fetch('/api/teach/pose');
         const data = await res.json();
         const degs = data.joints_deg || [0, 0, 0, 0, 0, 0];
         for (let i = 0; i < 6; i++) {
-          const el = document.getElementById(`rack-pr-j${i + 1}`);
+          const el = document.getElementById(`${p}-pr-j${i + 1}`);
           if (el) el.value = Number(degs[i]).toFixed(1);
         }
         showToast('Captured live arm joints into Post-Retreat form!');
@@ -7571,60 +7815,64 @@
       }
     }
 
-    function _getRackPrList() {
-      if (!currentRackConfig) return [];
-      currentRackConfig.post_retreat_waypoints = currentRackConfig.post_retreat_waypoints || [];
-      return currentRackConfig.post_retreat_waypoints;
+    function _getRackPrList(profile = 'rack') {
+      const st = _getRackState(profile);
+      if (!st.config) return [];
+      st.config.post_retreat_waypoints = st.config.post_retreat_waypoints || [];
+      return st.config.post_retreat_waypoints;
     }
 
-    function openEditRackPostRetreatWp(idx, evt) {
+    function openEditRackPostRetreatWp(idx, evt, profile = 'rack') {
       if (evt) evt.stopPropagation();
-      if (Date.now() < _suppressWpClickUntil || editingRackPrIdx === idx) return;
-      const list = _getRackPrList();
-      editingRackPrIdx = idx;
-      editingRackPrBackup = JSON.parse(JSON.stringify(list[idx]));
-      renderRackPostRetreatList();
+      const st = _getRackState(profile);
+      if (Date.now() < _suppressWpClickUntil || st.editingIdx === idx) return;
+      const list = _getRackPrList(profile);
+      st.editingIdx = idx;
+      st.editingBackup = JSON.parse(JSON.stringify(list[idx]));
+      renderRackPostRetreatList(profile);
     }
 
-    async function closeEditRackPostRetreatWp(evt, saveChanges = false) {
+    async function closeEditRackPostRetreatWp(evt, saveChanges = false, profile = 'rack') {
       if (evt) evt.stopPropagation();
-      const idx = editingRackPrIdx;
-      const list = _getRackPrList();
+      const st = _getRackState(profile);
+      const idx = st.editingIdx;
+      const list = _getRackPrList(profile);
       if (idx === null) return;
-      if (!saveChanges && editingRackPrBackup !== null) {
-        list[idx] = editingRackPrBackup;
+      if (!saveChanges && st.editingBackup !== null) {
+        list[idx] = st.editingBackup;
       }
-      editingRackPrIdx = null;
-      editingRackPrBackup = null;
-      if (saveChanges) await saveRackConfig(true);
-      renderRackPostRetreatList();
+      st.editingIdx = null;
+      st.editingBackup = null;
+      if (saveChanges) await saveRackConfig(true, profile);
+      renderRackPostRetreatList(profile);
     }
 
-    function applyRackPostRetreatEdits(idx) {
-      const wp = _getRackPrList()[idx];
+    function applyRackPostRetreatEdits(idx, profile = 'rack') {
+      const p = _getRackState(profile).prefix;
+      const wp = _getRackPrList(profile)[idx];
       if (!wp) return;
       const oldJ = _isValidJointsWp(wp) ? wp.joints : [0, 0, 0, 0, 0, 0];
       wp.joints = [0, 1, 2, 3, 4, 5].map(i => {
-        const el = document.getElementById(`edit-rack-pr-j${i + 1}`);
+        const el = document.getElementById(`edit-${p}-pr-j${i + 1}`);
         const d = el ? parseFloat(el.value) : NaN;
         return Number.isFinite(d) ? _degToRad(d) : oldJ[i];
       });
-      const elDur = document.getElementById('edit-rack-pr-dur');
+      const elDur = document.getElementById(`edit-${p}-pr-dur`);
       if (elDur) wp.duration = Math.max(0.1, parseFloat(elDur.value) || 2.0);
-      const elGrip = document.getElementById('edit-rack-pr-grip');
-      const elFBox = document.getElementById('edit-rack-pr-force-box');
-      const elOBox = document.getElementById('edit-rack-pr-open-box');
+      const elGrip = document.getElementById(`edit-${p}-pr-grip`);
+      const elFBox = document.getElementById(`edit-${p}-pr-force-box`);
+      const elOBox = document.getElementById(`edit-${p}-pr-open-box`);
       if (elGrip) {
         const g = elGrip.value || null;
         wp.gripper = g;
         if (elFBox) elFBox.style.display = (g === 'close') ? 'flex' : 'none';
         if (elOBox) elOBox.style.display = (g === 'open') ? 'flex' : 'none';
         if (g === 'close') {
-          const rf = parseFloat(document.getElementById('edit-rack-pr-force')?.value ?? '1.2');
+          const rf = parseFloat(document.getElementById(`edit-${p}-pr-force`)?.value ?? '1.2');
           wp.gripper_force = (Number.isFinite(rf) && rf > 0) ? Math.min(2.0, Math.max(0.05, Math.round(rf * 100) / 100)) : 1.2;
           wp.gripper_open_m = null;
         } else if (g === 'open') {
-          const ro = parseFloat(document.getElementById('edit-rack-pr-open-mm')?.value ?? '80');
+          const ro = parseFloat(document.getElementById(`edit-${p}-pr-open-mm`)?.value ?? '80');
           wp.gripper_open_m = Number.isFinite(ro) ? Math.min(0.096, Math.max(0.0, Math.round(ro) / 1000.0)) : 0.080;
           wp.gripper_force = null;
         } else {
@@ -7634,13 +7882,14 @@
       }
     }
 
-    async function addRackPostRetreatWp() {
-      const list = _getRackPrList();
-      const jointsRad = [1, 2, 3, 4, 5, 6].map(i => _degToRad(parseFloat(document.getElementById(`rack-pr-j${i}`)?.value ?? '0') || 0));
-      const dur = Math.max(0.2, parseFloat(document.getElementById('rack-pr-dur')?.value ?? '2.0') || 2.0);
-      const grip = document.getElementById('rack-pr-grip')?.value || null;
-      const forceVal = parseFloat(document.getElementById('rack-pr-force')?.value ?? '0.4') || 0.4;
-      const openMmRaw = parseFloat(document.getElementById('rack-pr-open-mm')?.value ?? '80');
+    async function addRackPostRetreatWp(profile = 'rack') {
+      const p = _getRackState(profile).prefix;
+      const list = _getRackPrList(profile);
+      const jointsRad = [1, 2, 3, 4, 5, 6].map(i => _degToRad(parseFloat(document.getElementById(`${p}-pr-j${i}`)?.value ?? '0') || 0));
+      const dur = Math.max(0.2, parseFloat(document.getElementById(`${p}-pr-dur`)?.value ?? '2.0') || 2.0);
+      const grip = document.getElementById(`${p}-pr-grip`)?.value || null;
+      const forceVal = parseFloat(document.getElementById(`${p}-pr-force`)?.value ?? '0.4') || 0.4;
+      const openMmRaw = parseFloat(document.getElementById(`${p}-pr-open-mm`)?.value ?? '80');
       list.push({
         joints: jointsRad,
         duration: dur,
@@ -7648,41 +7897,45 @@
         gripper_force: (grip === 'close') ? forceVal : null,
         gripper_open_m: (grip === 'open' && Number.isFinite(openMmRaw)) ? Math.min(0.096, Math.max(0.0, Math.round(openMmRaw) / 1000.0)) : null,
       });
-      await saveRackConfig(true);
-      renderRackPostRetreatList();
+      await saveRackConfig(true, profile);
+      renderRackPostRetreatList(profile);
     }
 
-    async function removeRackPostRetreatWp(idx, evt) {
+    async function removeRackPostRetreatWp(idx, evt, profile = 'rack') {
       if (evt) evt.stopPropagation();
-      _getRackPrList().splice(idx, 1);
-      if (editingRackPrIdx === idx) { editingRackPrIdx = null; editingRackPrBackup = null; }
-      await saveRackConfig(true);
-      renderRackPostRetreatList();
+      const st = _getRackState(profile);
+      _getRackPrList(profile).splice(idx, 1);
+      if (st.editingIdx === idx) { st.editingIdx = null; st.editingBackup = null; }
+      await saveRackConfig(true, profile);
+      renderRackPostRetreatList(profile);
     }
 
-    function startRackPostRetreatPointerDrag(event, idx) {
-      if (editingRackPrIdx !== null) return;
-      _startListPointerDrag(event, 'rack-post-retreat-list', idx, async (fromIdx, toIdx) => {
-        const list = _getRackPrList();
+    function startRackPostRetreatPointerDrag(event, idx, profile = 'rack') {
+      const st = _getRackState(profile);
+      if (st.editingIdx !== null) return;
+      _startListPointerDrag(event, `${st.prefix}-post-retreat-list`, idx, async (fromIdx, toIdx) => {
+        const list = _getRackPrList(profile);
         const [moved] = list.splice(fromIdx, 1);
         list.splice(toIdx, 0, moved);
-        renderRackPostRetreatList();
-        await saveRackConfig(true);
+        renderRackPostRetreatList(profile);
+        await saveRackConfig(true, profile);
       });
     }
 
-    function renderRackPostRetreatList() {
-      const container = document.getElementById('rack-post-retreat-list');
-      const countEl = document.getElementById('rack-post-retreat-count');
+    function renderRackPostRetreatList(profile = 'rack') {
+      const st = _getRackState(profile);
+      const p = st.prefix;
+      const container = document.getElementById(`${p}-post-retreat-list`);
+      const countEl = document.getElementById(`${p}-post-retreat-count`);
       if (!container) return;
-      const list = _getRackPrList();
+      const list = _getRackPrList(profile);
       if (countEl) countEl.innerText = `${list.length} waypoint${list.length === 1 ? '' : 's'}`;
       if (list.length === 0) {
         container.innerHTML = `<div style="text-align:center; padding:18px; color:var(--text-faint); font-size:0.82rem;">No Post-Retreat transfer/place waypoints yet. Add below or export from Teach &amp; Record.</div>`;
         return;
       }
       container.innerHTML = list.map((wp, idx) => {
-        const isEditing = editingRackPrIdx === idx;
+        const isEditing = st.editingIdx === idx;
         const jDegArr = (wp.joints || [0,0,0,0,0,0]).map(v => _radToDegStr(v, 1));
         const jDegText = jDegArr.map(s => `${s}&deg;`).join(', ');
         const dur = Number(wp.duration ?? 2.0).toFixed(1);
@@ -7695,7 +7948,7 @@
         }
         if (!isEditing) {
           return `
-            <div class="wp-item-row" data-index="${idx}" onpointerdown="startRackPostRetreatPointerDrag(event, ${idx})" onclick="openEditRackPostRetreatWp(${idx}, event)">
+            <div class="wp-item-row" data-index="${idx}" onpointerdown="startRackPostRetreatPointerDrag(event, ${idx}, '${profile}')" onclick="openEditRackPostRetreatWp(${idx}, event, '${profile}')">
               <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
                 <span class="wp-drag-handle" onclick="event.stopPropagation()">:::</span>
                 <div class="wp-item-desc" style="flex:1; min-width:0;">
@@ -7703,74 +7956,78 @@
                   <div style="font-size:0.72rem; color:var(--text-muted); margin-top:2px;">${dur}s | ${gripBadge}</div>
                 </div>
               </div>
-              <button class="queue-item-remove" onclick="removeRackPostRetreatWp(${idx}, event)" title="Remove">X</button>
+              <button class="queue-item-remove" onclick="removeRackPostRetreatWp(${idx}, event, '${profile}')" title="Remove">X</button>
             </div>
           `;
         }
         return `
           <div class="wp-item-row wp-item-editing" onclick="event.stopPropagation()">
             <div class="wp-edit-grid-3">
-              <div class="wp-inline-field"><label class="wp-inline-label">J1 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-rack-pr-j1" value="${jDegArr[0]}" oninput="applyRackPostRetreatEdits(${idx})"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J2 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-rack-pr-j2" value="${jDegArr[1]}" oninput="applyRackPostRetreatEdits(${idx})"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J3 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-rack-pr-j3" value="${jDegArr[2]}" oninput="applyRackPostRetreatEdits(${idx})"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J4 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-rack-pr-j4" value="${jDegArr[3]}" oninput="applyRackPostRetreatEdits(${idx})"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J5 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-rack-pr-j5" value="${jDegArr[4]}" oninput="applyRackPostRetreatEdits(${idx})"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J6 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-rack-pr-j6" value="${jDegArr[5]}" oninput="applyRackPostRetreatEdits(${idx})"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J1 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j1" value="${jDegArr[0]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J2 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j2" value="${jDegArr[1]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J3 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j3" value="${jDegArr[2]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J4 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j4" value="${jDegArr[3]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J5 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j5" value="${jDegArr[4]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J6 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j6" value="${jDegArr[5]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
             </div>
             <div class="wp-edit-grid-3">
-              <div class="wp-inline-field"><label class="wp-inline-label">Duration (s)</label><input type="number" step="0.1" min="0.2" class="wp-inline-input" id="edit-rack-pr-dur" value="${wp.duration ?? 2.0}" oninput="applyRackPostRetreatEdits(${idx})"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Duration (s)</label><input type="number" step="0.1" min="0.2" class="wp-inline-input" id="edit-${p}-pr-dur" value="${wp.duration ?? 2.0}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
               <div class="wp-inline-field">
                 <label class="wp-inline-label">Gripper</label>
-                <select class="wp-inline-select" id="edit-rack-pr-grip" onchange="applyRackPostRetreatEdits(${idx})">
+                <select class="wp-inline-select" id="edit-${p}-pr-grip" onchange="applyRackPostRetreatEdits(${idx}, '${profile}')">
                   <option value="" ${!wp.gripper ? 'selected' : ''}>None</option>
                   <option value="open" ${wp.gripper === 'open' ? 'selected' : ''}>Open</option>
                   <option value="close" ${wp.gripper === 'close' ? 'selected' : ''}>Close</option>
                 </select>
               </div>
-              <div class="wp-inline-field" id="edit-rack-pr-force-box" style="display:${wp.gripper === 'close' ? 'flex' : 'none'};"><label class="wp-inline-label">Force (Nm)</label><input type="number" step="0.05" min="0.05" max="2.0" class="wp-inline-input" id="edit-rack-pr-force" value="${wp.gripper_force ?? 1.2}" oninput="applyRackPostRetreatEdits(${idx})"></div>
-              <div class="wp-inline-field" id="edit-rack-pr-open-box" style="display:${wp.gripper === 'open' ? 'flex' : 'none'};"><label class="wp-inline-label">Open (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="edit-rack-pr-open-mm" value="${(wp.gripper_open_m !== undefined && wp.gripper_open_m !== null) ? Math.round(Number(wp.gripper_open_m) * 1000) : 80}" oninput="applyRackPostRetreatEdits(${idx})"></div>
+              <div class="wp-inline-field" id="edit-${p}-pr-force-box" style="display:${wp.gripper === 'close' ? 'flex' : 'none'};"><label class="wp-inline-label">Force (Nm)</label><input type="number" step="0.05" min="0.05" max="2.0" class="wp-inline-input" id="edit-${p}-pr-force" value="${wp.gripper_force ?? 1.2}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field" id="edit-${p}-pr-open-box" style="display:${wp.gripper === 'open' ? 'flex' : 'none'};"><label class="wp-inline-label">Open (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="edit-${p}-pr-open-mm" value="${(wp.gripper_open_m !== undefined && wp.gripper_open_m !== null) ? Math.round(Number(wp.gripper_open_m) * 1000) : 80}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:6px;">
-              <button type="button" class="btn-sm" onclick="closeEditRackPostRetreatWp(event, false)">Cancel</button>
-              <button type="button" class="btn-sm btn-primary" onclick="closeEditRackPostRetreatWp(event, true)">Save</button>
+              <button type="button" class="btn-sm" onclick="closeEditRackPostRetreatWp(event, false, '${profile}')">Cancel</button>
+              <button type="button" class="btn-sm btn-primary" onclick="closeEditRackPostRetreatWp(event, true, '${profile}')">Save</button>
             </div>
           </div>
         `;
       }).join('');
     }
 
-    function updateRackExecMode() {
-      const sel = document.querySelector('input[name="rack-exec-mode"]:checked');
+    function updateRackExecMode(profile = 'rack') {
+      const p = _getRackState(profile).prefix;
+      const sel = document.querySelector(`input[name="${p}-exec-mode"]:checked`);
       const mode = sel ? sel.value : 'all';
-      const stepBtn = document.getElementById('btn-step-rack');
+      const stepBtn = document.getElementById(`btn-step-${p}`);
       if (stepBtn) stepBtn.style.display = (mode === 'step') ? 'block' : 'none';
     }
 
-    async function startRackExecution(explicitFloorIndices = null) {
-      await saveRackConfig(true);
-      const sel = document.querySelector('input[name="rack-exec-mode"]:checked');
+    async function startRackExecution(explicitFloorIndices = null, profile = 'rack') {
+      const st = _getRackState(profile);
+      const p = st.prefix;
+      await saveRackConfig(true, profile);
+      const sel = document.querySelector(`input[name="${p}-exec-mode"]:checked`);
       const mode = explicitFloorIndices ? 'single' : (sel ? sel.value : 'all');
-      const scanFirst = Boolean(document.getElementById('rack-scan-before-run')?.checked ?? true);
+      const scanFirst = Boolean(document.getElementById(`${p}-scan-before-run`)?.checked ?? true);
       try {
-        const res = await fetch('/api/rack', {
+        const res = await fetch(st.api, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ action: 'execute', mode: mode, scan_first: scanFirst, floor_indices: explicitFloorIndices }),
         });
         const data = await res.json();
         if (data.success) {
-          showToast(`Started Rack Picking (${mode.toUpperCase()})!`);
+          showToast(`Started ${st.label} (${mode.toUpperCase()})!`);
         } else {
-          showToast(data.error || 'Failed to start Rack Picking');
+          showToast(data.error || `Failed to start ${st.label}`);
         }
       } catch (err) {
-        showToast('Rack execution error: ' + err);
+        showToast(`${st.label} execution error: ` + err);
       }
     }
 
-    async function stepRackExecution() {
+    async function stepRackExecution(profile = 'rack') {
+      const st = _getRackState(profile);
       try {
-        await fetch('/api/rack', {
+        await fetch(st.api, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ action: 'step' }),
@@ -7823,7 +8080,7 @@
         currentSettingsSubtab = savedSubtab;
       }
       const savedTab = sessionStorage.getItem('active_tab');
-      if (savedTab && ['station', 'fixed-motion', 'rack-picking', 'waypoints', 'teach', 'settings', 'config', 'camera-calib', 'handeye-calib'].includes(savedTab)) {
+      if (savedTab && ['station', 'fixed-motion', 'rack-picking', 'well-plate', 'waypoints', 'teach', 'settings', 'config', 'camera-calib', 'handeye-calib'].includes(savedTab)) {
         switchTab(savedTab);
       }
     } catch(e) {}
