@@ -2378,8 +2378,16 @@
                 <div><label class="wp-inline-label">J5 (deg)</label><input type="number" id="rack-pr-j5" step="0.5" value="30.0" class="form-input"></div>
                 <div><label class="wp-inline-label">J6 (deg)</label><input type="number" id="rack-pr-j6" step="0.5" value="0.0" class="form-input"></div>
               </div>
-              <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px; margin-top:8px; align-items:end;">
+              <div style="display:grid; grid-template-columns: repeat(5, 1fr); gap:8px; margin-top:8px; align-items:end;">
+                <div>
+                  <label class="wp-inline-label">Motion</label>
+                  <select id="rack-pr-motion" class="form-input">
+                    <option value="joint">Joint Space</option>
+                    <option value="cartesian">Cartesian (Straight)</option>
+                  </select>
+                </div>
                 <div><label class="wp-inline-label">Duration (s)</label><input type="number" id="rack-pr-dur" step="0.1" min="0.2" value="2.0" class="form-input"></div>
+                <div><label class="wp-inline-label">Settle (s)</label><input type="number" id="rack-pr-settle" step="0.1" min="0" max="5" value="0.0" class="form-input"></div>
                 <div>
                   <label class="wp-inline-label">Gripper</label>
                   <select id="rack-pr-grip" class="form-input" onchange="toggleRackPrGripFields()">
@@ -2543,8 +2551,16 @@
                 <div><label class="wp-inline-label">J5 (deg)</label><input type="number" id="wp-rack-pr-j5" step="0.5" value="30.0" class="form-input"></div>
                 <div><label class="wp-inline-label">J6 (deg)</label><input type="number" id="wp-rack-pr-j6" step="0.5" value="0.0" class="form-input"></div>
               </div>
-              <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px; margin-top:8px; align-items:end;">
+              <div style="display:grid; grid-template-columns: repeat(5, 1fr); gap:8px; margin-top:8px; align-items:end;">
+                <div>
+                  <label class="wp-inline-label">Motion</label>
+                  <select id="wp-rack-pr-motion" class="form-input">
+                    <option value="joint">Joint Space</option>
+                    <option value="cartesian">Cartesian (Straight)</option>
+                  </select>
+                </div>
                 <div><label class="wp-inline-label">Duration (s)</label><input type="number" id="wp-rack-pr-dur" step="0.1" min="0.2" value="2.0" class="form-input"></div>
+                <div><label class="wp-inline-label">Settle (s)</label><input type="number" id="wp-rack-pr-settle" step="0.1" min="0" max="5" value="0.0" class="form-input"></div>
                 <div>
                   <label class="wp-inline-label">Gripper</label>
                   <select id="wp-rack-pr-grip" class="form-input" onchange="toggleRackPrGripFields('well_plate')">
@@ -5181,6 +5197,8 @@
       return (list || []).map(wp => {
         const clean = {
           duration: Math.max(0.1, parseFloat(wp.duration) || 2.0),
+          motion_mode: (String(wp.motion_mode || 'joint').toLowerCase() === 'cartesian') ? 'cartesian' : 'joint',
+          settle_s: Math.min(5.0, Math.max(0.0, Math.round((parseFloat(wp.settle_s) || 0.0) * 100) / 100)),
           gripper: wp.gripper || null,
           gripper_force: (wp.gripper === 'close') ? (parseFloat(wp.gripper_force) || 1.2) : null,
           gripper_open_m: (wp.gripper === 'open' && wp.gripper_open_m !== undefined && wp.gripper_open_m !== null && Number.isFinite(Number(wp.gripper_open_m)))
@@ -7436,6 +7454,7 @@
         markerXyz: null,
         editingIdx: null,
         editingBackup: null,
+        placeGenIdx: null,
       },
       well_plate: {
         api: '/api/well-plate',
@@ -7448,6 +7467,7 @@
         markerXyz: null,
         editingIdx: null,
         editingBackup: null,
+        placeGenIdx: null,
       },
     };
     let currentRackConfig = null;
@@ -7827,9 +7847,68 @@
       const st = _getRackState(profile);
       if (Date.now() < _suppressWpClickUntil || st.editingIdx === idx) return;
       const list = _getRackPrList(profile);
+      st.placeGenIdx = null;
       st.editingIdx = idx;
       st.editingBackup = JSON.parse(JSON.stringify(list[idx]));
       renderRackPostRetreatList(profile);
+    }
+
+    function toggleRackPlaceGen(idx, evt, profile = 'rack') {
+      if (evt) evt.stopPropagation();
+      const st = _getRackState(profile);
+      st.editingIdx = null;
+      st.editingBackup = null;
+      st.placeGenIdx = (st.placeGenIdx === idx) ? null : idx;
+      renderRackPostRetreatList(profile);
+    }
+
+    async function generateRackPlaceSequence(idx, evt, profile = 'rack') {
+      if (evt) evt.stopPropagation();
+      const st = _getRackState(profile);
+      const p = st.prefix;
+      const list = _getRackPrList(profile);
+      const wp = list[idx];
+      if (!wp || !_isValidJointsWp(wp)) {
+        showToast('Invalid joints on selected waypoint.');
+        return;
+      }
+      const liftMm = parseFloat(document.getElementById(`gen-${p}-pr-lift-mm`)?.value ?? '25');
+      const insDur = parseFloat(document.getElementById(`gen-${p}-pr-dur`)?.value ?? '3.0');
+      const settleS = parseFloat(document.getElementById(`gen-${p}-pr-settle`)?.value ?? '0.4');
+      const openMm = parseFloat(document.getElementById(`gen-${p}-pr-open-mm`)?.value ?? '72');
+      try {
+        const res = await fetch(st.api, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            action: 'generate_place_sequence',
+            joints: wp.joints,
+            lift_z_m: Math.min(0.12, Math.max(0.005, (Number.isFinite(liftMm) ? liftMm : 25) / 1000.0)),
+            pre_duration_s: Math.max(0.2, Number(wp.duration) || 2.0),
+            insert_duration_s: Math.max(0.2, Number.isFinite(insDur) ? insDur : 3.0),
+            retract_duration_s: 1.5,
+            settle_s: Math.min(5.0, Math.max(0.0, Number.isFinite(settleS) ? settleS : 0.4)),
+            gripper_open_m: Math.min(0.096, Math.max(0.0, (Number.isFinite(openMm) ? openMm : 72) / 1000.0)),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success || !Array.isArray(data.waypoints)) {
+          showToast(data.error || 'Failed to generate 3-Step Place sequence');
+          return;
+        }
+        const generated = data.waypoints.map((item, k) => {
+          const clone = JSON.parse(JSON.stringify(item));
+          if (Array.isArray(data.fk_list) && data.fk_list[k]) clone._fk = data.fk_list[k];
+          return clone;
+        });
+        list.splice(idx, 1, ...generated);
+        st.placeGenIdx = null;
+        renderRackPostRetreatList(profile);
+        await saveRackConfig(true, profile);
+        showToast('Expanded 3-Step Place sequence & saved!');
+      } catch (err) {
+        showToast('Error generating 3-Step Place sequence');
+      }
     }
 
     async function closeEditRackPostRetreatWp(evt, saveChanges = false, profile = 'rack') {
@@ -7857,8 +7936,12 @@
         const d = el ? parseFloat(el.value) : NaN;
         return Number.isFinite(d) ? _degToRad(d) : oldJ[i];
       });
+      const elMotion = document.getElementById(`edit-${p}-pr-motion`);
+      if (elMotion) wp.motion_mode = (elMotion.value === 'cartesian') ? 'cartesian' : 'joint';
       const elDur = document.getElementById(`edit-${p}-pr-dur`);
       if (elDur) wp.duration = Math.max(0.1, parseFloat(elDur.value) || 2.0);
+      const elSettle = document.getElementById(`edit-${p}-pr-settle`);
+      if (elSettle) wp.settle_s = Math.min(5.0, Math.max(0.0, Math.round((parseFloat(elSettle.value) || 0.0) * 100) / 100));
       const elGrip = document.getElementById(`edit-${p}-pr-grip`);
       const elFBox = document.getElementById(`edit-${p}-pr-force-box`);
       const elOBox = document.getElementById(`edit-${p}-pr-open-box`);
@@ -7886,13 +7969,17 @@
       const p = _getRackState(profile).prefix;
       const list = _getRackPrList(profile);
       const jointsRad = [1, 2, 3, 4, 5, 6].map(i => _degToRad(parseFloat(document.getElementById(`${p}-pr-j${i}`)?.value ?? '0') || 0));
+      const motionMode = (document.getElementById(`${p}-pr-motion`)?.value === 'cartesian') ? 'cartesian' : 'joint';
       const dur = Math.max(0.2, parseFloat(document.getElementById(`${p}-pr-dur`)?.value ?? '2.0') || 2.0);
+      const settleS = Math.min(5.0, Math.max(0.0, Math.round((parseFloat(document.getElementById(`${p}-pr-settle`)?.value ?? '0.0') || 0.0) * 100) / 100));
       const grip = document.getElementById(`${p}-pr-grip`)?.value || null;
       const forceVal = parseFloat(document.getElementById(`${p}-pr-force`)?.value ?? '0.4') || 0.4;
       const openMmRaw = parseFloat(document.getElementById(`${p}-pr-open-mm`)?.value ?? '80');
       list.push({
         joints: jointsRad,
+        motion_mode: motionMode,
         duration: dur,
+        settle_s: settleS,
         gripper: grip,
         gripper_force: (grip === 'close') ? forceVal : null,
         gripper_open_m: (grip === 'open' && Number.isFinite(openMmRaw)) ? Math.min(0.096, Math.max(0.0, Math.round(openMmRaw) / 1000.0)) : null,
@@ -7906,6 +7993,7 @@
       const st = _getRackState(profile);
       _getRackPrList(profile).splice(idx, 1);
       if (st.editingIdx === idx) { st.editingIdx = null; st.editingBackup = null; }
+      if (st.placeGenIdx === idx) { st.placeGenIdx = null; }
       await saveRackConfig(true, profile);
       renderRackPostRetreatList(profile);
     }
@@ -7936,15 +8024,48 @@
       }
       container.innerHTML = list.map((wp, idx) => {
         const isEditing = st.editingIdx === idx;
+        const isPlaceGen = st.placeGenIdx === idx;
         const jDegArr = (wp.joints || [0,0,0,0,0,0]).map(v => _radToDegStr(v, 1));
         const jDegText = jDegArr.map(s => `${s}&deg;`).join(', ');
         const dur = Number(wp.duration ?? 2.0).toFixed(1);
+        const motionMode = (String(wp.motion_mode || 'joint').toLowerCase() === 'cartesian') ? 'cartesian' : 'joint';
+        const settleS = Math.max(0.0, Number(wp.settle_s || 0.0));
+        const motionBadge = (motionMode === 'cartesian')
+          ? '<span class="wp-badge" style="background:rgba(16,185,129,0.16); color:#34d399; border:1px solid rgba(16,185,129,0.3);">Cartesian</span>'
+          : '<span class="wp-badge" style="background:rgba(255,255,255,0.06); color:var(--text-muted);">Joint</span>';
+        const settleBadge = (settleS > 0.001)
+          ? `<span class="wp-badge" style="background:rgba(245,158,11,0.16); color:#fbbf24;">Settle ${settleS.toFixed(1)}s</span>`
+          : '';
+        const fkCart = wp._fk && wp._fk.cartesian;
+        const fkText = fkCart
+          ? ` | XYZ (${Number(fkCart.x).toFixed(3)}, ${Number(fkCart.y).toFixed(3)}, ${Number(fkCart.z).toFixed(3)}m)`
+          : '';
         let gripBadge = '<span class="wp-badge" style="background:rgba(255,255,255,0.06); color:var(--text-faint);">No Grip</span>';
         if (wp.gripper === 'open') {
           const lbl = (wp.gripper_open_m !== undefined && wp.gripper_open_m !== null) ? `Open (${Math.round(Number(wp.gripper_open_m) * 1000)} mm)` : 'Open';
           gripBadge = `<span class="wp-badge" style="background:rgba(56,189,248,0.15); color:#38bdf8;">${lbl}</span>`;
         } else if (wp.gripper === 'close') {
           gripBadge = `<span class="wp-badge" style="background:rgba(234,179,8,0.15); color:#eab308;">Close (${wp.gripper_force ?? 1.2} Nm)</span>`;
+        }
+        if (isPlaceGen) {
+          const defOpenMm = (wp.gripper_open_m !== undefined && wp.gripper_open_m !== null) ? Math.round(Number(wp.gripper_open_m) * 1000) : 72;
+          return `
+            <div class="wp-item-row wp-item-editing" onclick="event.stopPropagation()">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <strong style="font-size:0.8rem; color:#34d399;">Generate 3-Step Place around WP #${idx + 1} (Pre-Place +Z &rarr; Cartesian -Z Insert &rarr; Cartesian +Z Retract)</strong>
+              </div>
+              <div class="wp-edit-grid-4" style="display:grid; grid-template-columns: repeat(4, 1fr); gap:6px;">
+                <div class="wp-inline-field"><label class="wp-inline-label">Hover +Z (mm)</label><input type="number" step="1" min="5" max="120" class="wp-inline-input" id="gen-${p}-pr-lift-mm" value="25"></div>
+                <div class="wp-inline-field"><label class="wp-inline-label">Insert Dur (s)</label><input type="number" step="0.1" min="0.2" max="20" class="wp-inline-input" id="gen-${p}-pr-dur" value="3.0"></div>
+                <div class="wp-inline-field"><label class="wp-inline-label">Settle (s)</label><input type="number" step="0.1" min="0" max="5" class="wp-inline-input" id="gen-${p}-pr-settle" value="0.4"></div>
+                <div class="wp-inline-field"><label class="wp-inline-label">Open (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="gen-${p}-pr-open-mm" value="${defOpenMm}"></div>
+              </div>
+              <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:8px;">
+                <button type="button" class="btn-sm" onclick="toggleRackPlaceGen(${idx}, event, '${profile}')">Cancel</button>
+                <button type="button" class="btn-sm btn-primary" onclick="generateRackPlaceSequence(${idx}, event, '${profile}')">Expand 3-Step Place &amp; Auto-Save</button>
+              </div>
+            </div>
+          `;
         }
         if (!isEditing) {
           return `
@@ -7953,10 +8074,15 @@
                 <span class="wp-drag-handle" onclick="event.stopPropagation()">:::</span>
                 <div class="wp-item-desc" style="flex:1; min-width:0;">
                   <div><strong>#${idx + 1}</strong> <span style="font-family:var(--font-mono); color:#22d3ee; font-size:0.78rem;">[${jDegText}]</span></div>
-                  <div style="font-size:0.72rem; color:var(--text-muted); margin-top:2px;">${dur}s | ${gripBadge}</div>
+                  <div style="font-size:0.72rem; color:var(--text-muted); margin-top:2px; display:flex; align-items:center; flex-wrap:wrap; gap:4px;">
+                    <span>${dur}s${fkText}</span> ${motionBadge} ${settleBadge} ${gripBadge}
+                  </div>
                 </div>
               </div>
-              <button class="queue-item-remove" onclick="removeRackPostRetreatWp(${idx}, event, '${profile}')" title="Remove">X</button>
+              <div style="display:flex; align-items:center; gap:4px;">
+                <button type="button" class="btn-sm" style="padding:2px 7px; font-size:0.72rem; background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.3);" onclick="toggleRackPlaceGen(${idx}, event, '${profile}')" title="Expand into Pre-Place +Z -> Cartesian -Z Insert -> Cartesian +Z Retract">3-Step Place</button>
+                <button class="queue-item-remove" onclick="removeRackPostRetreatWp(${idx}, event, '${profile}')" title="Remove">X</button>
+              </div>
             </div>
           `;
         }
@@ -7971,7 +8097,15 @@
               <div class="wp-inline-field"><label class="wp-inline-label">J6 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j6" value="${jDegArr[5]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
             </div>
             <div class="wp-edit-grid-3">
+              <div class="wp-inline-field">
+                <label class="wp-inline-label">Motion Mode</label>
+                <select class="wp-inline-select" id="edit-${p}-pr-motion" onchange="applyRackPostRetreatEdits(${idx}, '${profile}')">
+                  <option value="joint" ${motionMode === 'joint' ? 'selected' : ''}>Joint Space</option>
+                  <option value="cartesian" ${motionMode === 'cartesian' ? 'selected' : ''}>Cartesian (Straight)</option>
+                </select>
+              </div>
               <div class="wp-inline-field"><label class="wp-inline-label">Duration (s)</label><input type="number" step="0.1" min="0.2" class="wp-inline-input" id="edit-${p}-pr-dur" value="${wp.duration ?? 2.0}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Settle (s)</label><input type="number" step="0.1" min="0" max="5" class="wp-inline-input" id="edit-${p}-pr-settle" value="${settleS}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
               <div class="wp-inline-field">
                 <label class="wp-inline-label">Gripper</label>
                 <select class="wp-inline-select" id="edit-${p}-pr-grip" onchange="applyRackPostRetreatEdits(${idx}, '${profile}')">

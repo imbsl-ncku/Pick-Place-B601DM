@@ -3172,6 +3172,156 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.state.staged_waypoints = orig_staged
             self.state.active_overlay_mode = "station"
 
+    def test_precision_dock_place_unified_queue_and_api(self) -> None:
+        from scripts.web_grasp_gui import (
+            _compute_joint_fk_info,
+            _generate_cartesian_place_sequence,
+            _sanitize_fixed_sequence_items,
+        )
+
+        # 1. Sanitization preserves motion_mode & settle_s and defaults legacy items
+        sanitized = _sanitize_fixed_sequence_items([
+            {"joints": [0.0, -0.5, -0.5, 0.0, 0.5, 0.0], "duration": 2.0, "gripper": None},
+            {"joints": [0.1, -0.5, -0.5, 0.0, 0.5, 0.0], "duration": 3.0, "motion_mode": "CARTESIAN", "settle_s": 0.4, "gripper": "open", "gripper_open_m": 0.072},
+        ])
+        self.assertEqual(sanitized[0]["motion_mode"], "joint")
+        self.assertEqual(sanitized[0]["settle_s"], 0.0)
+        self.assertEqual(sanitized[1]["motion_mode"], "cartesian")
+        self.assertEqual(sanitized[1]["settle_s"], 0.4)
+        self.assertEqual(sanitized[1]["gripper_open_m"], 0.072)
+
+        # 2. HTTP /api/rack action="generate_place_sequence" generates exact 3-step sequence around Place
+        orig_wps_text = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_rack = copy.deepcopy(self.state.rack_picking)
+        orig_ctrl = self.state.controller
+        orig_driver = self.state.grasp_driver
+        orig_dry = self.state.dry_run
+        orig_enabled = self.state.robot_enabled
+        orig_det = self.state.rack_marker_detected
+        orig_xyz = self.state.rack_marker_xyz
+        orig_floors = self.state.rack_computed_floors
+        try:
+            q_place = [0.97389, -0.8203, -0.51662, -0.35779, 0.96691, 0.06807]
+            res_gen = self.fetch(
+                "/api/rack",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({
+                    "action": "generate_place_sequence",
+                    "joints": q_place,
+                    "lift_z_m": 0.025,
+                    "pre_duration_s": 2.0,
+                    "insert_duration_s": 3.2,
+                    "retract_duration_s": 1.4,
+                    "settle_s": 0.45,
+                    "gripper_open_m": 0.072,
+                }),
+            )
+            self.assertEqual(res_gen.code, 200)
+            gen_body = json.loads(res_gen.body)
+            self.assertTrue(gen_body["success"])
+            gen_wps = gen_body["waypoints"]
+            gen_fks = gen_body["fk_list"]
+            self.assertEqual(len(gen_wps), 3)
+            self.assertEqual([w["motion_mode"] for w in gen_wps], ["joint", "cartesian", "cartesian"])
+            self.assertEqual(gen_wps[1]["gripper"], "open")
+            self.assertEqual(gen_wps[1]["gripper_open_m"], 0.072)
+            self.assertEqual(gen_wps[1]["settle_s"], 0.45)
+            self.assertIsNone(gen_wps[0]["gripper"])
+            self.assertIsNone(gen_wps[2]["gripper"])
+            self.assertAlmostEqual(
+                gen_fks[0]["cartesian"]["z"] - gen_fks[1]["cartesian"]["z"],
+                0.025,
+                places=3,
+            )
+            self.assertAlmostEqual(gen_fks[0]["cartesian"]["x"], gen_fks[1]["cartesian"]["x"], places=3)
+            self.assertAlmostEqual(gen_fks[0]["cartesian"]["y"], gen_fks[1]["cartesian"]["y"], places=3)
+            self.assertEqual(gen_wps[0]["joints"], gen_wps[2]["joints"])
+
+            # Invalid empty joints rejects cleanly with 400
+            res_bad = self.fetch(
+                "/api/rack",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "generate_place_sequence", "joints": [0.0]}),
+            )
+            self.assertEqual(res_bad.code, 400)
+
+            # 3. Pre-flight validation + mixed Joint transit + Cartesian Place execution in _execute_rack_picking
+            normal_transit = {
+                "joints": [0.97389, -0.8203, -0.51662, -0.35779, 0.96691, 0.06807],
+                "duration": 1.6,
+                "motion_mode": "joint",
+                "settle_s": 0.0,
+                "gripper": None,
+                "gripper_force": None,
+                "gripper_open_m": None,
+            }
+            mixed_pr = [normal_transit] + gen_wps
+            worker = RobotWorker(self.state)
+            preflight = worker.validate_fixed_sequence_feasibility(mixed_pr)
+            self.assertTrue(preflight["all_valid"])
+            self.assertEqual([d["motion_mode"] for d in preflight["details"]], ["joint", "joint", "cartesian", "cartesian"])
+
+            q_live = np.zeros(6, dtype=np.float64)
+            mock_ctrl = SimpleNamespace(
+                _n=6, _dt=0.01, _running=True, _q_target=q_live.copy(), _traj=[], _moving=False,
+                _send_thread=None, _stop_send=threading.Event(),
+                move_to_traj=Mock(return_value=True),
+                rebotarm=SimpleNamespace(get_state=lambda: (q_live.copy(), np.zeros(6), np.zeros(6))),
+            )
+            mock_driver = Mock()
+            mock_driver.grasp.return_value = True
+            self.state.controller = mock_ctrl
+            self.state.grasp_driver = mock_driver
+            self.state.dry_run = False
+            self.state.robot_enabled = True
+            self.state.rack_picking["post_retreat_waypoints"] = mixed_pr
+            self.state.rack_picking["floors"] = [{"name": "Floor 1", "dz_m": -0.04, "enabled": True}]
+            self.state.rack_picking["offsets"]["lift_z_m"] = 0.01
+            self.state.rack_marker_detected = True
+            self.state.rack_marker_xyz = [0.333, 0.170, 0.270]
+            self.state.rack_computed_floors = None
+
+            fk_insert = _compute_joint_fk_info(np.asarray(gen_wps[1]["joints"], dtype=np.float64))["cartesian"]
+            fk_retract = _compute_joint_fk_info(np.asarray(gen_wps[2]["joints"], dtype=np.float64))["cartesian"]
+
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05) as mock_mj, \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None), \
+                 patch.object(worker.abort_event, "wait", return_value=False) as mock_wait:
+                worker._execute_rack_picking({"profile": "rack", "mode": "all", "scan_first": False})
+
+            # Joint moves: Pregrasp (1) + normal_transit (1) + Pre-Place (1) = 3
+            self.assertEqual(mock_mj.call_count, 3)
+            # Cartesian moves: Grasp + Lift + Retreat (3) + Insert + Retract (2) + Return Scan Ready (1) = 6
+            self.assertEqual(mock_ctrl.move_to_traj.call_count, 6)
+            cart_calls = mock_ctrl.move_to_traj.call_args_list
+            self.assertEqual(
+                cart_calls[3].args[:6],
+                (fk_insert["x"], fk_insert["y"], fk_insert["z"], fk_insert["roll"], fk_insert["pitch"], fk_insert["yaw"]),
+            )
+            self.assertEqual(cart_calls[3].kwargs["duration"], 3.2)
+            self.assertEqual(
+                cart_calls[4].args[:6],
+                (fk_retract["x"], fk_retract["y"], fk_retract["z"], fk_retract["roll"], fk_retract["pitch"], fk_retract["yaw"]),
+            )
+            self.assertEqual(cart_calls[4].kwargs["duration"], 1.4)
+            # Verify settle_s pause (0.45s) fired before opening gripper to 72 mm
+            settle_timeouts = [c.kwargs.get("timeout") for c in mock_wait.call_args_list if c.kwargs.get("timeout") == 0.45]
+            self.assertEqual(len(settle_timeouts), 2)
+            self.assertTrue(any(c.kwargs.get("distance_m") == 0.072 for c in mock_driver.open_gripper.call_args_list))
+        finally:
+            self.state.waypoints_cfg_path.write_text(orig_wps_text, encoding="utf-8")
+            self.state.rack_picking = orig_rack
+            self.state.controller = orig_ctrl
+            self.state.grasp_driver = orig_driver
+            self.state.dry_run = orig_dry
+            self.state.robot_enabled = orig_enabled
+            self.state.rack_marker_detected = orig_det
+            self.state.rack_marker_xyz = orig_xyz
+            self.state.rack_computed_floors = orig_floors
+            self.state.active_overlay_mode = "station"
+
 
 if __name__ == "__main__":
     unittest.main()

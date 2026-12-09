@@ -81,7 +81,7 @@ rack_picking:
     duration: 4.0
   approach_rpy:
     roll: 0.0
-    pitch: 0.0
+    pitch: -0.02
     yaw: 0.0
   offsets:
     dx_pre_m: -0.145
@@ -106,67 +106,101 @@ rack_picking:
   floors:
   - name: Floor 1
     dz_m: -0.009
-    enabled: false
+    enabled: true
   - name: Floor 2
     dz_m: -0.047
-    enabled: false
+    enabled: true
   - name: Floor 3
     dz_m: -0.092
-    enabled: false
+    enabled: true
   - name: Floor 1.2
-    dz_m: -0.011
+    dz_m: -0.01
     enabled: true
   - name: Floor 2.2
-    dz_m: -0.047
-    enabled: false
+    dz_m: -0.049
+    enabled: true
   - name: Floor 3.2
-    dz_m: -0.092
-    enabled: false
+    dz_m: -0.093
+    enabled: true
   post_retreat_waypoints:
   - duration: 2
+    motion_mode: joint
+    settle_s: 0.0
     gripper: null
     gripper_force: null
     gripper_open_m: null
     joints:
-    - 0.355
-    - -0.4885
-    - -0.4828
-    - -0.0463
-    - 0.3645
-    - 0.0257
+    - 0.1253
+    - -0.1539
+    - -0.4248
+    - 0.1299
+    - 0.0578
+    - -0.0605
   - duration: 2
+    motion_mode: joint
+    settle_s: 0.4
     gripper: null
     gripper_force: null
     gripper_open_m: null
     joints:
-    - -0.8238
-    - -1.3975
-    - -0.4847
-    - -0.9859
-    - -0.7757
-    - -0.1322
-  - duration: 2
+    - -0.8352
+    - -1.53298
+    - -0.65884
+    - -0.94685
+    - -0.8585
+    - -0.0975
+  - duration: 3
+    motion_mode: cartesian
+    settle_s: 0.4
     gripper: open
     gripper_force: null
-    gripper_open_m: 0.07
+    gripper_open_m: 0.068
     joints:
-    - -0.8322
-    - -1.4235
-    - -0.4789
-    - -0.9478
-    - -0.8062
-    - -0.1539
-  - duration: 2
+    - -0.83601
+    - -1.61617
+    - -0.60912
+    - -1.08036
+    - -0.8587
+    - -0.09774
+  - duration: 1.5
+    motion_mode: cartesian
+    settle_s: 0.0
     gripper: null
     gripper_force: null
     gripper_open_m: null
     joints:
-    - -0.8322
-    - -1.3102
-    - -0.4793
-    - -0.9932
-    - -0.783
-    - -0.0704
+    - -0.8352
+    - -1.53298
+    - -0.65884
+    - -0.94685
+    - -0.8585
+    - -0.0975
+  - duration: 2
+    motion_mode: joint
+    settle_s: 0.0
+    gripper: null
+    gripper_force: null
+    gripper_open_m: null
+    joints:
+    - -0.6643
+    - -0.3557
+    - -0.337
+    - -0.1944
+    - -0.6235
+    - -0.0532
+  - duration: 2
+    motion_mode: joint
+    settle_s: 0.0
+    gripper: null
+    gripper_force: null
+    gripper_open_m: null
+    joints:
+    - 0.469
+    - -0.3447
+    - -0.337
+    - -0.0727
+    - 0.4702
+    - -0.0196
 well_plate_picking:
   marker:
     dict_id: 20
@@ -211,6 +245,8 @@ well_plate_picking:
     enabled: true
   post_retreat_waypoints:
   - duration: 3
+    motion_mode: joint
+    settle_s: 0.0
     gripper: open
     gripper_force: null
     gripper_open_m: 0.096

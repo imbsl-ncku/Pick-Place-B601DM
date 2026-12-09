@@ -567,6 +567,87 @@ def _nudge_joints_seeded_ik(
     }
 
 
+def _normalize_waypoint_motion_mode(raw: Any) -> str:
+    """Return canonical motion mode ('joint' or 'cartesian')."""
+    return "cartesian" if str(raw or "").strip().lower() == "cartesian" else "joint"
+
+
+def _generate_cartesian_place_sequence(
+    q_place_rad: Any,
+    lift_z_m: float = 0.025,
+    pre_duration_s: float = 2.0,
+    insert_duration_s: float = 3.0,
+    retract_duration_s: float = 1.5,
+    settle_s: float = 0.4,
+    gripper_open_m: Optional[float] = 0.072,
+    ctrl: Any = None,
+) -> dict[str, Any]:
+    """Build [Pre-Place (+Z), Cartesian -Z Insert, Cartesian +Z Retract] around a taught seated Place pose."""
+    q_place = np.asarray(q_place_rad, dtype=np.float64).reshape(-1)
+    if q_place.shape != (6,) or not np.all(np.isfinite(q_place)):
+        raise ValueError("Place joint configuration must contain 6 finite floats.")
+
+    fk_place = _compute_joint_fk_info(q_place, ctrl=ctrl)
+    if not fk_place["limits_ok"]:
+        raise ValueError("; ".join(fk_place["limit_errors"]))
+    if not fk_place["z_safe"]:
+        raise ValueError(f"Place pose FK Z={fk_place['cartesian']['z']:.3f}m is below table limit (0.010m).")
+
+    dz_total = _clamp_finite_float(lift_z_m, 0.025, 0.005, 0.12, 4)
+    t_pre = _clamp_finite_float(pre_duration_s, 2.0, 0.2, 20.0, 2)
+    t_ins = _clamp_finite_float(insert_duration_s, 3.0, 0.2, 20.0, 2)
+    t_ret = _clamp_finite_float(retract_duration_s, 1.5, 0.2, 20.0, 2)
+    t_settle = _clamp_finite_float(settle_s, 0.4, 0.0, 5.0, 2)
+    open_m = _sanitize_gripper_open_m(gripper_open_m, "open")
+    if open_m is None:
+        open_m = 0.072
+
+    # Solve hover pose above Place via seeded +Z IK steps (<=0.04m per call to stay branch-safe)
+    q_hover = q_place.copy()
+    rem = dz_total
+    while rem > 1e-6:
+        step = min(0.04, rem)
+        nudged = _nudge_joints_seeded_ik(q_hover, "z", step, ctrl=ctrl)
+        q_hover = np.asarray(nudged["joints"], dtype=np.float64)
+        rem -= step
+
+    q_place_list = [round(float(v), 5) for v in q_place]
+    q_hover_list = [round(float(v), 5) for v in q_hover]
+    waypoints = [
+        {
+            "joints": q_hover_list,
+            "duration": t_pre,
+            "motion_mode": "joint",
+            "settle_s": t_settle,
+            "gripper": None,
+            "gripper_force": None,
+            "gripper_open_m": None,
+        },
+        {
+            "joints": q_place_list,
+            "duration": t_ins,
+            "motion_mode": "cartesian",
+            "settle_s": t_settle,
+            "gripper": "open",
+            "gripper_force": None,
+            "gripper_open_m": open_m,
+        },
+        {
+            "joints": q_hover_list,
+            "duration": t_ret,
+            "motion_mode": "cartesian",
+            "settle_s": 0.0,
+            "gripper": None,
+            "gripper_force": None,
+            "gripper_open_m": None,
+        },
+    ]
+    return {
+        "waypoints": waypoints,
+        "fk_list": _compute_fixed_sequence_fk_list(waypoints, ctrl=ctrl),
+    }
+
+
 def _pose_to_seeded_joints(
     wp: dict[str, Any],
     q_seed: Optional[np.ndarray] = None,
@@ -3316,13 +3397,18 @@ class RobotWorker(threading.Thread):
         warnings: list[str] = []
         all_valid = True
         q_prev = np.zeros(6, dtype=np.float64)
+        p_prev: Optional[np.ndarray] = None
 
         for idx, wp in enumerate(waypoints):
+            motion_mode = _normalize_waypoint_motion_mode(wp.get("motion_mode"))
+            settle_s = _clamp_finite_float(wp.get("settle_s"), 0.0, 0.0, 5.0, 2)
             q_wp, parse_err = _extract_fixed_joints(wp)
             if q_wp is None:
                 all_valid = False
                 results.append({
                     "index": idx + 1,
+                    "motion_mode": motion_mode,
+                    "settle_s": settle_s,
                     "joints": None,
                     "joints_deg": None,
                     "z_safe": False,
@@ -3338,13 +3424,20 @@ class RobotWorker(threading.Thread):
             cart = fk_info["cartesian"]
             z_safe = bool(fk_info["z_safe"])
             limits_ok = bool(fk_info["limits_ok"])
+            p_cur = np.array([float(cart["x"]), float(cart["y"]), float(cart["z"])], dtype=np.float64)
 
-            # Sample intermediate joint-space interpolation arc to guard against curved table collisions
+            # Sample intermediate path to guard against collisions along either Cartesian line or joint-space arc
             arc_z_min = float(cart["z"])
-            for s_val in np.linspace(0.1, 0.9, 9):
-                q_mid = q_prev + (q_wp - q_prev) * float(s_val)
-                mid_fk = _compute_joint_fk_info(q_mid, ctrl=ctrl)
-                arc_z_min = min(arc_z_min, float(mid_fk["cartesian"]["z"]))
+            if motion_mode == "cartesian":
+                if p_prev is not None:
+                    for s_val in np.linspace(0.1, 0.9, 9):
+                        p_mid = p_prev + (p_cur - p_prev) * float(s_val)
+                        arc_z_min = min(arc_z_min, float(p_mid[2]))
+            else:
+                for s_val in np.linspace(0.1, 0.9, 9):
+                    q_mid = q_prev + (q_wp - q_prev) * float(s_val)
+                    mid_fk = _compute_joint_fk_info(q_mid, ctrl=ctrl)
+                    arc_z_min = min(arc_z_min, float(mid_fk["cartesian"]["z"]))
             arc_z_safe = (arc_z_min >= 0.01)
 
             err_parts: list[str] = []
@@ -3353,8 +3446,9 @@ class RobotWorker(threading.Thread):
             if not z_safe:
                 err_parts.append(f"FK Z={cart['z']:.3f}m is below table safety limit (0.010m)")
             elif not arc_z_safe:
+                kind_lbl = "Cartesian transition line" if motion_mode == "cartesian" else "Joint-space transition arc"
                 err_parts.append(
-                    f"Joint-space transition arc dips to Z={arc_z_min:.3f}m (< 0.010m). Add a higher hover waypoint."
+                    f"{kind_lbl} dips to Z={arc_z_min:.3f}m (< 0.010m). Add a higher hover waypoint."
                 )
 
             err_msg = "; ".join(err_parts) if err_parts else None
@@ -3374,6 +3468,8 @@ class RobotWorker(threading.Thread):
 
             results.append({
                 "index": idx + 1,
+                "motion_mode": motion_mode,
+                "settle_s": settle_s,
                 "joints": [round(float(v), 5) for v in q_wp],
                 "joints_deg": [round(float(np.degrees(v)), 2) for v in q_wp],
                 "cartesian": cart,
@@ -3388,6 +3484,7 @@ class RobotWorker(threading.Thread):
                 "error": err_msg,
             })
             q_prev = q_wp
+            p_prev = p_cur
 
         return {
             "all_valid": all_valid,
@@ -3932,7 +4029,7 @@ class RobotWorker(threading.Thread):
                     if self.abort_event.wait(timeout=min(t_out, 0.15)):
                         raise ExecutionAborted("Emergency stop requested at Retreat.")
 
-                # Step E: Custom Joint-Space Post-Retreat Waypoints (transfer / place)
+                # Step E: Unified Post-Retreat Waypoints (Joint transit + optional Cartesian tight-hole placing)
                 for p_idx, pwp in enumerate(post_retreat):
                     if self.abort_event.is_set():
                         raise ExecutionAborted("Emergency stop requested before Post-Retreat Waypoint.")
@@ -3940,20 +4037,46 @@ class RobotWorker(threading.Thread):
                     pdur = float(pwp.get("duration", 2.0))
                     if not math.isfinite(pdur) or pdur <= 0.0:
                         pdur = 2.0
+                    pmode = _normalize_waypoint_motion_mode(pwp.get("motion_mode"))
+                    psettle = _clamp_finite_float(pwp.get("settle_s"), 0.0, 0.0, 5.0, 2)
                     pgrip = pwp.get("gripper")
                     pforce = pwp.get("gripper_force")
                     popen = pwp.get("gripper_open_m")
+                    mode_tag = "Cartesian" if pmode == "cartesian" else "Joint"
 
                     if is_step:
                         self._wait_rack_step(
-                            f"{spfx}: {fname} ({pr_step}/{n_steps}): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} (Grip: {pgrip or 'None'})"
+                            f"{spfx}: {fname} ({pr_step}/{n_steps}): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} [{mode_tag}] (Grip: {pgrip or 'None'})"
                         )
                     with self.state.lock:
                         self.state.status = "executing"
-                        self.state.status_detail = f"{spfx}: {fname} -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)}"
+                        self.state.status_detail = f"{spfx}: {fname} -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} [{mode_tag}]"
                     if not dry:
-                        eff_pdur = _move_joints_min_jerk(ctrl, q_pwp, duration=pdur, abort_event=self.abort_event)
-                        _wait_motion(ctrl, eff_pdur, abort_event=self.abort_event)
+                        if pmode == "cartesian":
+                            cart_pwp = _compute_joint_fk_info(q_pwp, ctrl=ctrl)["cartesian"]
+                            self.state.log(
+                                f"{ltag} {fname}: Post-Retreat WP #{p_idx + 1} [Cartesian] ({cart_pwp['x']:.3f}, {cart_pwp['y']:.3f}, {cart_pwp['z']:.3f})"
+                            )
+                            ok_pwp = ctrl.move_to_traj(
+                                cart_pwp["x"],
+                                cart_pwp["y"],
+                                cart_pwp["z"],
+                                cart_pwp["roll"],
+                                cart_pwp["pitch"],
+                                cart_pwp["yaw"],
+                                duration=pdur,
+                            )
+                            if not ok_pwp:
+                                raise RuntimeError(
+                                    f"{fname}: Cartesian move failed at Post-Retreat WP #{p_idx + 1}; halting safely before gripper action."
+                                )
+                            _wait_motion(ctrl, pdur, abort_event=self.abort_event)
+                        else:
+                            eff_pdur = _move_joints_min_jerk(ctrl, q_pwp, duration=pdur, abort_event=self.abort_event)
+                            _wait_motion(ctrl, eff_pdur, abort_event=self.abort_event)
+                        if psettle > 0.0:
+                            if self.abort_event.wait(timeout=psettle):
+                                raise ExecutionAborted("Emergency stop requested during Post-Retreat Settle.")
                         _handle_waypoint_gripper(
                             driver,
                             pgrip,
@@ -3965,6 +4088,8 @@ class RobotWorker(threading.Thread):
                     else:
                         if self.abort_event.wait(timeout=min(pdur, 0.12)):
                             raise ExecutionAborted("Emergency stop requested during Post-Retreat WP.")
+                        if psettle > 0.0 and self.abort_event.wait(timeout=min(psettle, 0.08)):
+                            raise ExecutionAborted("Emergency stop requested during Post-Retreat Settle.")
                         _handle_waypoint_gripper(
                             driver,
                             pgrip,
@@ -4668,6 +4793,8 @@ def _sanitize_fixed_sequence_items(raw_list: list[Any]) -> list[dict[str, Any]]:
         cleaned = {k: copy.deepcopy(v) for k, v in item.items() if not str(k).startswith("_")}
         if isinstance(cleaned.get("joints"), (list, tuple)) and len(cleaned["joints"]) == 6:
             cleaned["joints"] = [round(float(v), 5) for v in cleaned["joints"]]
+        cleaned["motion_mode"] = _normalize_waypoint_motion_mode(cleaned.get("motion_mode"))
+        cleaned["settle_s"] = _clamp_finite_float(cleaned.get("settle_s"), 0.0, 0.0, 5.0, 2)
         if cleaned.get("gripper") == "close":
             cleaned["gripper_force"] = _sanitize_gripper_force(cleaned.get("gripper_force"), "close", default_force=1.2)
             cleaned["gripper_open_m"] = None
@@ -6038,6 +6165,39 @@ class RackApiHandler(tornado.web.RequestHandler):
                     if body.get("save_to_disk", True):
                         state.save_waypoints_to_disk()
                 self.write(json.dumps({"success": True, "profile": pmeta["profile"], cfg_key: sanitized, "computed_floors": plan}))
+                return
+
+            if action == "generate_place_sequence":
+                try:
+                    with state.lock:
+                        ctrl = state.controller
+                        rack_cfg = copy.deepcopy(getattr(state, pmeta["cfg_attr"]))
+                    joints_in = body.get("joints")
+                    if joints_in is None and body.get("index") is not None:
+                        pr_list = rack_cfg.get("post_retreat_waypoints", [])
+                        p_idx = int(body["index"])
+                        if not (0 <= p_idx < len(pr_list)):
+                            raise ValueError(f"Post-retreat waypoint index {p_idx} out of range.")
+                        joints_in = pr_list[p_idx].get("joints")
+                    gen = _generate_cartesian_place_sequence(
+                        joints_in,
+                        lift_z_m=float(body.get("lift_z_m", 0.025)),
+                        pre_duration_s=float(body.get("pre_duration_s", 2.0)),
+                        insert_duration_s=float(body.get("insert_duration_s", 3.0)),
+                        retract_duration_s=float(body.get("retract_duration_s", 1.5)),
+                        settle_s=float(body.get("settle_s", 0.4)),
+                        gripper_open_m=body.get("gripper_open_m", 0.072),
+                        ctrl=ctrl,
+                    )
+                    self.write(json.dumps({
+                        "success": True,
+                        "profile": pmeta["profile"],
+                        "waypoints": gen["waypoints"],
+                        "fk_list": gen["fk_list"],
+                    }))
+                except (ValueError, RuntimeError, TypeError) as exc:
+                    self.set_status(400)
+                    self.write(json.dumps({"success": False, "error": str(exc)}))
                 return
 
             if action == "scan":

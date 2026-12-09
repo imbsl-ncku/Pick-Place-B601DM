@@ -378,7 +378,14 @@ def _run_rack_motion_sequence(
     full_cycle: bool = False,
 ) -> None:
     """Execute Pregrasp -> +X Grasp -> +Z Lift -> -X Retreat (plus optional full-cycle scan/post-retreat) mirroring web_grasp_gui.py."""
-    from scripts.web_grasp_gui import _move_joints_min_jerk, _move_ready, _wait_motion
+    from scripts.web_grasp_gui import (
+        _clamp_finite_float,
+        _compute_joint_fk_info,
+        _move_joints_min_jerk,
+        _move_ready,
+        _normalize_waypoint_motion_mode,
+        _wait_motion,
+    )
 
     for tag, rack_cfg, marker_xyz, selected_floors in profiles:
         off = rack_cfg.get("offsets", {})
@@ -437,10 +444,33 @@ def _run_rack_motion_sequence(
             if full_cycle:
                 for p_idx, (pwp, pdur) in enumerate(zip(post_retreat, timings["post_retreat_durations_s"])):
                     q_pwp = np.asarray(pwp["joints"], dtype=np.float64)
+                    pmode = _normalize_waypoint_motion_mode(pwp.get("motion_mode"))
+                    psettle = _clamp_finite_float(pwp.get("settle_s"), 0.0, 0.0, 5.0, 2)
                     recorder.set_phase(f"{f_tag}_post_retreat_{p_idx + 1}")
-                    print(f"  [{f_tag}] {fname}: Joint -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} [{pdur:.1f}s]")
-                    eff_pwp = _move_joints_min_jerk(controller, q_pwp, duration=pdur)
-                    _wait_motion(controller, eff_pwp)
+                    if pmode == "cartesian":
+                        cart_pwp = _compute_joint_fk_info(q_pwp, ctrl=controller)["cartesian"]
+                        print(
+                            f"  [{f_tag}] {fname}: Cartesian -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} "
+                            f"({cart_pwp['x']:.3f}, {cart_pwp['y']:.3f}, {cart_pwp['z']:.3f}) [{pdur:.1f}s]"
+                        )
+                        if not controller.move_to_traj(
+                            cart_pwp["x"],
+                            cart_pwp["y"],
+                            cart_pwp["z"],
+                            cart_pwp["roll"],
+                            cart_pwp["pitch"],
+                            cart_pwp["yaw"],
+                            duration=pdur,
+                        ):
+                            raise RuntimeError(f"[{f_tag}] Cartesian Post-Retreat WP #{p_idx + 1} planning failed.")
+                        _wait_motion(controller, pdur)
+                    else:
+                        print(f"  [{f_tag}] {fname}: Joint -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} [{pdur:.1f}s]")
+                        eff_pwp = _move_joints_min_jerk(controller, q_pwp, duration=pdur)
+                        _wait_motion(controller, eff_pwp)
+                    if psettle > 0.0:
+                        recorder.set_phase(f"{f_tag}_post_retreat_{p_idx + 1}_settle")
+                        time.sleep(psettle)
 
         if full_cycle and scan_pose:
             recorder.set_phase(f"{tag}_return_scan_ready")
@@ -568,7 +598,16 @@ def execute_dry_run(
                         for p_idx, (pwp, pdur) in enumerate(zip(post_retreat, timings["post_retreat_durations_s"])):
                             q_pwp = np.asarray(pwp["joints"], dtype=np.float64)
                             p_pwp = np.asarray(compute_fk(pin_model, pad_q_for_model(pin_model, q_pwp, 6))[0], dtype=np.float64)
-                            _append_motion_with_settle(q_cur, q_pwp, p_cur, p_pwp, pdur, f"{f_tag}_post_retreat_{p_idx + 1}", settle_s)
+                            extra_settle = max(0.0, float(pwp.get("settle_s") or 0.0))
+                            _append_motion_with_settle(
+                                q_cur,
+                                q_pwp,
+                                p_cur,
+                                p_pwp,
+                                pdur,
+                                f"{f_tag}_post_retreat_{p_idx + 1}",
+                                settle_s + extra_settle,
+                            )
                             q_cur, p_cur = q_pwp, p_pwp
 
                 if full_cycle and scan_pose:

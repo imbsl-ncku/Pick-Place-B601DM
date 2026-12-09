@@ -104,25 +104,24 @@ class TestVibrationAnalysisRackModes(unittest.TestCase):
         self.assertEqual(calls[-1].kwargs["duration"], timings["slide_out_s"])
 
     def test_extract_rack_durations_matches_waypoints_yaml(self) -> None:
+        import yaml
+
         wp_path = Path(__file__).resolve().parent.parent / "config" / "waypoints.yaml"
+        wps_doc = yaml.safe_load(wp_path.read_text(encoding="utf-8"))
         profiles = _prepare_rack_vibration_profiles("both_racks", wp_path, all_floors=False)
-        petri_t = _extract_rack_durations(profiles[0][1])
-        wp_t = _extract_rack_durations(profiles[1][1])
-
-        self.assertEqual(petri_t["scan_ready_s"], 4.0)
-        self.assertEqual(petri_t["move_to_pregrasp_s"], 3.0)
-        self.assertEqual(petri_t["slide_in_s"], 2.5)
-        self.assertEqual(petri_t["lift_z_s"], 1.6)
-        self.assertEqual(petri_t["slide_out_s"], 3.0)
-        self.assertEqual(petri_t["settle_s"], 0.4)
-        self.assertEqual(petri_t["post_retreat_durations_s"], [2.5])
-
-        self.assertEqual(wp_t["scan_ready_s"], 4.0)
-        self.assertEqual(wp_t["move_to_pregrasp_s"], 3.0)
-        self.assertEqual(wp_t["slide_in_s"], 2.5)
-        self.assertEqual(wp_t["lift_z_s"], 1.6)
-        self.assertEqual(wp_t["slide_out_s"], 3.0)
-        self.assertEqual(wp_t["post_retreat_durations_s"], [3.0])
+        for (_, rack_cfg, _, _), yaml_key in zip(profiles, ("rack_picking", "well_plate_picking")):
+            raw = wps_doc[yaml_key]
+            t = _extract_rack_durations(rack_cfg)
+            self.assertEqual(t["scan_ready_s"], float(raw["scan_ready_pose"]["duration"]))
+            self.assertEqual(t["move_to_pregrasp_s"], float(raw["durations"]["move_to_pregrasp_s"]))
+            self.assertEqual(t["slide_in_s"], float(raw["durations"]["slide_in_s"]))
+            self.assertEqual(t["lift_z_s"], float(raw["durations"]["lift_z_s"]))
+            self.assertEqual(t["slide_out_s"], float(raw["durations"]["slide_out_s"]))
+            self.assertEqual(t["settle_s"], 0.4)
+            self.assertEqual(
+                t["post_retreat_durations_s"],
+                [float(p["duration"]) for p in raw.get("post_retreat_waypoints", [])],
+            )
 
     def test_full_cycle_dry_run_and_mocked_robot_sequence(self) -> None:
         wp_path = Path(__file__).resolve().parent.parent / "config" / "waypoints.yaml"
@@ -155,11 +154,51 @@ class TestVibrationAnalysisRackModes(unittest.TestCase):
              patch("time.sleep", return_value=None):
             _run_rack_motion_sequence(mock_ctrl, recorder, profiles, full_cycle=True)
 
+        from scripts.web_grasp_gui import _normalize_waypoint_motion_mode
+
         self.assertIn("petri_scan_ready", phase_history)
         self.assertIn(f"{f_tag}_post_retreat_1", phase_history)
         self.assertIn("petri_return_scan_ready", phase_history)
-        self.assertEqual(mock_mj.call_count, 2)
-        self.assertEqual(mock_mj.call_args_list[1].kwargs["duration"], 2.5)
+        pr_list = profiles[0][1].get("post_retreat_waypoints", [])
+        expected_joint_pr = sum(
+            1 for p in pr_list if _normalize_waypoint_motion_mode(p.get("motion_mode")) == "joint"
+        )
+        self.assertEqual(mock_mj.call_count, 1 + expected_joint_pr)
+        if expected_joint_pr > 0:
+            expected_pdur = _extract_rack_durations(profiles[0][1])["post_retreat_durations_s"][0]
+            self.assertEqual(mock_mj.call_args_list[1].kwargs["duration"], expected_pdur)
+
+        # Also verify Cartesian + settle_s post-retreat waypoints route through move_to_traj & sleep
+        cart_profiles = [
+            (
+                profiles[0][0],
+                {
+                    **profiles[0][1],
+                    "post_retreat_waypoints": [
+                        {
+                            "joints": profiles[0][1]["post_retreat_waypoints"][0]["joints"],
+                            "duration": 2.2,
+                            "motion_mode": "cartesian",
+                            "settle_s": 0.35,
+                        }
+                    ],
+                },
+                profiles[0][2],
+                profiles[0][3],
+            )
+        ]
+        cart_ctrl = SimpleNamespace(move_to_traj=Mock(return_value=True))
+        cart_phases: list[str] = []
+        with patch.object(recorder, "set_phase", side_effect=lambda ph: cart_phases.append(ph)), \
+             patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05) as cart_mj, \
+             patch("scripts.web_grasp_gui._wait_motion", return_value=None), \
+             patch("time.sleep", return_value=None) as mock_sleep:
+            _run_rack_motion_sequence(cart_ctrl, recorder, cart_profiles, full_cycle=True)
+
+        self.assertEqual(cart_mj.call_count, 1)  # Only pregrasp moved via joint min-jerk
+        self.assertIn(f"{f_tag}_post_retreat_1_settle", cart_phases)
+        self.assertEqual(cart_ctrl.move_to_traj.call_args_list[-2].kwargs["duration"], 2.2)
+        self.assertTrue(any(c.args == (0.35,) for c in mock_sleep.call_args_list))
 
 
 if __name__ == "__main__":
