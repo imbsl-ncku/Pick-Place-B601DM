@@ -710,6 +710,60 @@ def _clamp_finite_float(
     return round(float(np.clip(float(default), lo, hi)), decimals)
 
 
+def _default_lid_overrides() -> dict[str, Optional[float]]:
+    """Default optional Lid pick overrides (None inherits primary Dish settings)."""
+    return {
+        "dx_pre_m": None,
+        "dy_m": None,
+        "slide_x_m": None,
+        "lift_z_m": None,
+        "open_m": None,
+        "close_force_nm": None,
+    }
+
+
+def _resolve_rack_stage_params(rack_cfg: dict[str, Any], stage_kind: str = "dish") -> dict[str, float]:
+    """Return effective offsets, lift, and gripper params for 'dish' or 'lid' picking."""
+    off = rack_cfg.get("offsets", {}) or {}
+    grp = rack_cfg.get("gripper", {}) or {}
+    resolved = {
+        "dx_pre_m": float(off.get("dx_pre_m", -0.080)),
+        "dy_m": float(off.get("dy_m", 0.0)),
+        "slide_x_m": float(off.get("slide_x_m", 0.080)),
+        "lift_z_m": max(0.0, float(off.get("lift_z_m", 0.005))),
+        "open_m": float(grp.get("open_m", 0.080)),
+        "close_force_nm": float(grp.get("close_force_nm", 0.40)),
+    }
+    if stage_kind == "lid":
+        ov = rack_cfg.get("lid_overrides") or {}
+        if isinstance(ov, dict):
+            for k in resolved:
+                if ov.get(k) is not None:
+                    resolved[k] = float(ov[k])
+            resolved["lift_z_m"] = max(0.0, resolved["lift_z_m"])
+    return resolved
+
+
+def _build_rack_stage_sequence(
+    selected_floors: list[dict[str, Any]],
+    two_stage: bool,
+    sequence_order: str = "per_floor",
+) -> list[tuple[dict[str, Any], str]]:
+    """Build ordered (floor_entry, stage_kind) sequence for single or two-stage execution."""
+    if not two_stage:
+        return [(fl, "dish") for fl in selected_floors]
+    if str(sequence_order or "per_floor").strip().lower() == "lids_first":
+        lids = [(fl, "lid") for fl in selected_floors if fl.get("lid_enabled", True)]
+        dishes = [(fl, "dish") for fl in selected_floors]
+        return lids + dishes
+    stages: list[tuple[dict[str, Any], str]] = []
+    for fl in selected_floors:
+        if fl.get("lid_enabled", True):
+            stages.append((fl, "lid"))
+        stages.append((fl, "dish"))
+    return stages
+
+
 def _default_rack_picking_config(
     cfg: Optional[dict[str, Any]] = None,
     default_marker_id: int = 0,
@@ -717,6 +771,9 @@ def _default_rack_picking_config(
     """Return default persistent configuration for AprilTag Rack Picking (Option B)."""
     ready_cfg = ((cfg or {}).get("robot") or {}).get("ready_pose") or LOCAL_READY_POSE
     return {
+        "two_stage_mode": False,
+        "sequence_order": "per_floor",
+        "lid_overrides": _default_lid_overrides(),
         "marker": {
             "dict_id": 20,      # cv2.aruco.DICT_APRILTAG_36h11
             "marker_id": int(default_marker_id),
@@ -760,6 +817,7 @@ def _default_rack_picking_config(
             {"name": "Floor 3", "dz_m": -0.100, "enabled": True},
             {"name": "Floor 4", "dz_m": -0.130, "enabled": True},
         ],
+        "lid_post_retreat_waypoints": [],
         "post_retreat_waypoints": [],
     }
 
@@ -773,6 +831,27 @@ def _sanitize_rack_picking_config(
     base = _default_rack_picking_config(cfg, default_marker_id=default_marker_id)
     if not isinstance(raw, dict):
         return base
+
+    two_stage_mode = bool(raw.get("two_stage_mode", False))
+    seq_raw = str(raw.get("sequence_order", "per_floor") or "per_floor").strip().lower()
+    base["two_stage_mode"] = two_stage_mode
+    base["sequence_order"] = "lids_first" if seq_raw == "lids_first" else "per_floor"
+
+    ov_raw = raw.get("lid_overrides") if isinstance(raw.get("lid_overrides"), dict) else {}
+    ov_bounds = {
+        "dx_pre_m": (-0.5, 0.5, 4),
+        "dy_m": (-0.5, 0.5, 4),
+        "slide_x_m": (-0.25, 0.25, 4),
+        "lift_z_m": (0.0, 0.080, 4),
+        "open_m": (0.0, 0.096, 4),
+        "close_force_nm": (0.05, 2.0, 2),
+    }
+    lid_ov = _default_lid_overrides()
+    for k, (lo, hi, dec) in ov_bounds.items():
+        val = ov_raw.get(k)
+        if val is not None and str(val).strip() != "":
+            lid_ov[k] = _clamp_finite_float(val, 0.0, lo, hi, dec)
+    base["lid_overrides"] = lid_ov
 
     m_raw = raw.get("marker") if isinstance(raw.get("marker"), dict) else {}
     try:
@@ -855,17 +934,189 @@ def _sanitize_rack_picking_config(
                 continue
             name = str(fl.get("name") or f"Floor {idx + 1}").strip()[:40] or f"Floor {idx + 1}"
             dz_m = _clamp_finite_float(fl.get("dz_m"), -0.04 - 0.03 * idx, -0.60, 0.40, 4)
-            cleaned_floors.append({
+            fl_entry: dict[str, Any] = {
                 "name": name,
                 "dz_m": dz_m,
                 "enabled": bool(fl.get("enabled", True)),
-            })
+            }
+            if two_stage_mode or ("lid_dz_m" in fl) or ("lid_enabled" in fl):
+                raw_lid_dz = fl.get("lid_dz_m")
+                if raw_lid_dz is None or str(raw_lid_dz).strip() == "":
+                    raw_lid_dz = dz_m + 0.002
+                fl_entry["lid_dz_m"] = _clamp_finite_float(raw_lid_dz, dz_m + 0.002, -0.60, 0.40, 4)
+                fl_entry["lid_enabled"] = bool(fl.get("lid_enabled", True))
+            cleaned_floors.append(fl_entry)
         base["floors"] = cleaned_floors
+
+    if "lid_post_retreat_waypoints" in raw and isinstance(raw["lid_post_retreat_waypoints"], list):
+        base["lid_post_retreat_waypoints"] = _sanitize_fixed_sequence_items(raw["lid_post_retreat_waypoints"])
 
     if "post_retreat_waypoints" in raw and isinstance(raw["post_retreat_waypoints"], list):
         base["post_retreat_waypoints"] = _sanitize_fixed_sequence_items(raw["post_retreat_waypoints"])
 
     return base
+
+
+def _default_falcon_drop_rack() -> dict[str, Any]:
+    """Default disabled fixed-rack Falcon Drop Slots configuration."""
+    return {
+        "enabled": False,
+        "hover_dz_m": 0.06,
+        "slots": [],
+    }
+
+
+def _wrap_angle_pi(angle_rad: float) -> float:
+    """Wrap angle cleanly to [-pi, pi]."""
+    return float((float(angle_rad) + math.pi) % (2.0 * math.pi) - math.pi)
+
+
+def _sanitize_drop_slot(raw: Any, index: int = 0) -> dict[str, Any]:
+    """Validate and normalize one Falcon Drop Rack hole pose & settings."""
+    src = raw if isinstance(raw, dict) else {}
+    name_raw = str(src.get("name") or f"Slot {index + 1}").strip()
+    slot: dict[str, Any] = {
+        "name": name_raw[:32] or f"Slot {index + 1}",
+        "x": _clamp_finite_float(src.get("x"), 0.35, -0.80, 0.80, 4),
+        "y": _clamp_finite_float(src.get("y"), 0.25, -0.80, 0.80, 4),
+        "z": _clamp_finite_float(src.get("z"), 0.22, 0.010, 0.70, 4),
+        "roll": _clamp_finite_float(src.get("roll"), 0.0, -3.1416, 3.1416, 4),
+        "pitch": _clamp_finite_float(src.get("pitch"), 0.0, -3.1416, 3.1416, 4),
+        "yaw": _clamp_finite_float(src.get("yaw"), 0.0, -3.1416, 3.1416, 4),
+        "duration": _clamp_finite_float(src.get("duration"), 2.0, 0.2, 20.0, 2),
+        "descend_duration": _clamp_finite_float(src.get("descend_duration"), 1.5, 0.2, 20.0, 2),
+        "open_mm": int(round(_clamp_finite_float(src.get("open_mm"), 55, 0, 96, 0))),
+        "enabled": bool(src.get("enabled", True)),
+        "occupied": bool(src.get("occupied", False)),
+    }
+    for jkey in ("joints_drop", "joints_pre"):
+        jraw = src.get(jkey)
+        if isinstance(jraw, (list, tuple)) and len(jraw) == 6:
+            try:
+                vals = [round(float(v), 5) for v in jraw]
+                if all(math.isfinite(v) for v in vals):
+                    slot[jkey] = vals
+            except Exception:
+                pass
+    return slot
+
+
+def _sanitize_falcon_drop_rack(raw: Any) -> dict[str, Any]:
+    """Sanitize complete falcon_drop_rack configuration block."""
+    src = raw if isinstance(raw, dict) else {}
+    slots_raw = src.get("slots") if isinstance(src.get("slots"), list) else []
+    return {
+        "enabled": bool(src.get("enabled", False)),
+        "hover_dz_m": _clamp_finite_float(src.get("hover_dz_m"), 0.06, 0.0, 0.20, 4),
+        "slots": [_sanitize_drop_slot(item, i) for i, item in enumerate(slots_raw)],
+    }
+
+
+def _next_available_drop_slot(falcon_cfg: Any) -> Optional[tuple[int, dict[str, Any]]]:
+    """Return (0-based index, slot dict) of the first enabled unoccupied drop slot, or None."""
+    if not isinstance(falcon_cfg, dict):
+        return None
+    for idx, sl in enumerate(falcon_cfg.get("slots") or []):
+        if isinstance(sl, dict) and bool(sl.get("enabled", True)) and not bool(sl.get("occupied", False)):
+            return idx, sl
+    return None
+
+
+def _drop_rack_summary(falcon_cfg: Any) -> dict[str, Any]:
+    """Compact status summary for the Visual Grasping pill and Waypoints Editor header."""
+    cfg = falcon_cfg if isinstance(falcon_cfg, dict) else _default_falcon_drop_rack()
+    slots = cfg.get("slots") or []
+    enabled_slots = [sl for sl in slots if isinstance(sl, dict) and bool(sl.get("enabled", True))]
+    empty_slots = [sl for sl in enabled_slots if not bool(sl.get("occupied", False))]
+    nxt = _next_available_drop_slot(cfg)
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "hover_dz_m": float(cfg.get("hover_dz_m", 0.06)),
+        "total_count": len(slots),
+        "enabled_count": len(enabled_slots),
+        "empty_count": len(empty_slots),
+        "next_slot_index": (nxt[0] + 1) if nxt is not None else None,
+        "next_slot_name": nxt[1].get("name") if nxt is not None else None,
+    }
+
+
+def _resolve_drop_slot_ik(
+    slot: dict[str, Any],
+    hover_dz_m: float,
+    q_seed: Optional[Any] = None,
+    ctrl: Any = None,
+) -> tuple[list[float], list[float]]:
+    """Solve & safety-check seeded Pinocchio IK for Drop and Pre-Drop (+hover_dz_m) poses."""
+    pose_only = {
+        "x": float(slot["x"]),
+        "y": float(slot["y"]),
+        "z": float(slot["z"]),
+        "roll": float(slot.get("roll", 0.0)),
+        "pitch": float(slot.get("pitch", 0.0)),
+        "yaw": float(slot.get("yaw", 0.0)),
+    }
+    if pose_only["z"] < 0.010:
+        raise ValueError(f"Drop slot Z={pose_only['z']:.3f}m violates table floor limit (0.010m).")
+
+    seed_arr: Optional[np.ndarray] = None
+    for cand in (q_seed, slot.get("joints_drop")):
+        if isinstance(cand, (list, tuple, np.ndarray)) and len(cand) >= 6:
+            arr = np.asarray(cand[:6], dtype=np.float64)
+            if np.all(np.isfinite(arr)):
+                seed_arr = arr
+                break
+
+    q_drop_list = _pose_to_seeded_joints(pose_only, q_seed=seed_arr, ctrl=ctrl)
+    q_drop = np.asarray(q_drop_list, dtype=np.float64)
+    fk_drop = _compute_joint_fk_info(q_drop, ctrl=ctrl)
+    if not fk_drop["limits_ok"]:
+        raise ValueError("Drop pose: " + "; ".join(fk_drop["limit_errors"]))
+    if not fk_drop["z_safe"]:
+        raise ValueError(f"Drop pose Z={fk_drop['cartesian']['z']:.3f}m below table limit (0.010m).")
+
+    dz = _clamp_finite_float(hover_dz_m, 0.06, 0.0, 0.20, 4)
+    if dz <= 1e-6:
+        return q_drop_list, list(q_drop_list)
+
+    q_hover = q_drop.copy()
+    rem = dz
+    while rem > 1e-6:
+        step = min(0.04, rem)
+        nudged = _nudge_joints_seeded_ik(q_hover, "z", step, ctrl=ctrl)
+        q_hover = np.asarray(nudged["joints"], dtype=np.float64)
+        rem -= step
+    return q_drop_list, [round(float(v), 5) for v in q_hover]
+
+
+def _nudge_drop_slot_pose(
+    slot: dict[str, Any],
+    axis: str,
+    delta: float,
+    hover_dz_m: float,
+    ctrl: Any = None,
+) -> dict[str, Any]:
+    """Apply an incremental XYZ (m) or RPY (rad) nudge to a Drop Slot and verify Drop+PreDrop IK."""
+    axis_norm = str(axis or "").strip().lower()
+    if axis_norm not in ("x", "y", "z", "roll", "pitch", "yaw"):
+        raise ValueError(f"Unsupported drop slot nudge axis: {axis!r}")
+    delta_f = float(delta)
+    if not math.isfinite(delta_f):
+        raise ValueError("Nudge delta must be finite.")
+    if axis_norm in ("x", "y", "z") and abs(delta_f) > 0.05:
+        raise ValueError(f"Translation nudge |{delta_f}|m exceeds 0.05m per-step cap.")
+    if axis_norm in ("roll", "pitch", "yaw") and abs(delta_f) > 0.35:
+        raise ValueError(f"Rotation nudge |{delta_f}|rad exceeds 0.35rad per-step cap.")
+
+    cand = copy.deepcopy(slot)
+    if axis_norm in ("x", "y", "z"):
+        cand[axis_norm] = round(float(cand.get(axis_norm, 0.0)) + delta_f, 4)
+    else:
+        cand[axis_norm] = round(_wrap_angle_pi(float(cand.get(axis_norm, 0.0)) + delta_f), 4)
+
+    q_drop, q_pre = _resolve_drop_slot_ik(cand, hover_dz_m, q_seed=cand.get("joints_drop"), ctrl=ctrl)
+    cand["joints_drop"] = q_drop
+    cand["joints_pre"] = q_pre
+    return _sanitize_drop_slot(cand)
 
 
 def _normalize_rack_profile(profile: Any = "rack") -> str:
@@ -925,11 +1176,9 @@ def _compute_rack_floor_plan(
     if not all(math.isfinite(v) for v in (xm, ym, zm)):
         raise ValueError("AprilTag position must contain finite floats.")
 
-    offsets = rack_cfg.get("offsets", {})
-    dx_pre = float(offsets.get("dx_pre_m", -0.080))
-    dy_off = float(offsets.get("dy_m", 0.0))
-    slide_x = float(offsets.get("slide_x_m", 0.080))
-    lift_z = max(0.0, float(offsets.get("lift_z_m", 0.005)))
+    two_stage = bool(rack_cfg.get("two_stage_mode", False))
+    dish_params = _resolve_rack_stage_params(rack_cfg, "dish")
+    lift_z = dish_params["lift_z_m"]
 
     rpy = rack_cfg.get("approach_rpy", {})
     r_app = round(float(rpy.get("roll", 0.0)), 4)
@@ -958,30 +1207,22 @@ def _compute_rack_floor_plan(
             raise ValueError(f"{step_label} jump {step_jump:.2f} rad exceeds branch-continuity limit.")
         return q_step
 
-    for idx, fl in enumerate(floors):
-        name = str(fl.get("name") or f"Floor {idx + 1}")
-        dz_m = float(fl.get("dz_m", 0.0))
-        enabled = bool(fl.get("enabled", True))
-        selected = (idx in explicit_set) if explicit_set is not None else enabled
-
-        x_pre = round(xm + dx_pre, 4)
-        y_pre = round(ym + dy_off, 4)
-        z_k = round(zm + dz_m, 4)
-        z_lift = round(z_k + lift_z, 4)
-        x_grasp = round(x_pre + slide_x, 4)
+    def _compute_stage_pick_plan(dz_val: float, stage_params: dict[str, float], ref_seed: np.ndarray, check_chain_prev: Optional[np.ndarray]) -> dict[str, Any]:
+        x_pre = round(xm + stage_params["dx_pre_m"], 4)
+        y_pre = round(ym + stage_params["dy_m"], 4)
+        z_k = round(zm + dz_val, 4)
+        s_lift_z = stage_params["lift_z_m"]
+        z_lift = round(z_k + s_lift_z, 4)
+        x_grasp = round(x_pre + stage_params["slide_x_m"], 4)
 
         pre_pose = {"x": x_pre, "y": y_pre, "z": z_k, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
         grasp_pose = {"x": x_grasp, "y": y_pre, "z": z_k, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
         lift_pose = {"x": x_grasp, "y": y_pre, "z": z_lift, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
         retreat_pose = {"x": x_pre, "y": y_pre, "z": z_lift, "roll": r_app, "pitch": p_app, "yaw": yaw_app}
 
-        entry: dict[str, Any] = {
-            "index": idx,
-            "name": name,
-            "dz_m": round(dz_m, 4),
-            "lift_z_m": round(lift_z, 4),
-            "enabled": enabled,
-            "selected": selected,
+        out: dict[str, Any] = {
+            "dz_m": round(dz_val, 4),
+            "lift_z_m": round(s_lift_z, 4),
             "pregrasp_pose": pre_pose,
             "grasp_pose": grasp_pose,
             "lift_pose": lift_pose,
@@ -989,53 +1230,89 @@ def _compute_rack_floor_plan(
             "valid": False,
             "error": None,
         }
-        if selected:
-            selected_count += 1
-
         try:
             if z_k < 0.010:
                 raise ValueError(f"Floor Z={z_k:.3f}m violates table boundary (min 0.010m).")
 
-            q_pre = np.asarray(_pose_to_seeded_joints(pre_pose, q_seed=chain_seed, ctrl=ctrl), dtype=np.float64)
+            q_pre = np.asarray(_pose_to_seeded_joints(pre_pose, q_seed=ref_seed, ctrl=ctrl), dtype=np.float64)
             fk_pre = _compute_joint_fk_info(q_pre, ctrl=ctrl)
             if not fk_pre["limits_ok"]:
                 raise ValueError("Pregrasp: " + "; ".join(fk_pre["limit_errors"]))
             if not fk_pre["z_safe"]:
                 raise ValueError(f"Pregrasp FK Z={fk_pre['cartesian']['z']:.3f}m below table limit (0.010m).")
 
-            if prev_q_pre is None:
-                elbow_jump = float(np.max(np.abs(q_pre[1:4] - chain_seed[1:4])))
+            if check_chain_prev is None:
+                elbow_jump = float(np.max(np.abs(q_pre[1:4] - ref_seed[1:4])))
                 if elbow_jump > 1.5:
                     raise ValueError(f"Pregrasp elbow/wrist jump {elbow_jump:.2f} rad from seed exceeds continuity limit.")
             else:
-                floor_jump = float(np.max(np.abs(q_pre - prev_q_pre)))
+                floor_jump = float(np.max(np.abs(q_pre - check_chain_prev)))
                 if floor_jump > 1.2:
                     raise ValueError(f"Floor jump {floor_jump:.2f} rad exceeds continuity limit (branch flip guard).")
 
             q_grasp = _solve_step_ik("Grasp slide", grasp_pose, q_pre)
-            if lift_z > 1e-6:
+            if s_lift_z > 1e-6:
                 q_lift = _solve_step_ik("Lift", lift_pose, q_grasp)
                 q_retreat = _solve_step_ik("Retreat", retreat_pose, q_lift)
             else:
                 q_lift = q_grasp
                 q_retreat = q_pre
 
-            entry["q_pre"] = [round(float(v), 5) for v in q_pre]
-            entry["q_pre_deg"] = [round(float(np.degrees(v)), 1) for v in q_pre]
-            entry["q_grasp"] = [round(float(v), 5) for v in q_grasp]
-            entry["q_grasp_deg"] = [round(float(np.degrees(v)), 1) for v in q_grasp]
-            entry["q_lift"] = [round(float(v), 5) for v in q_lift]
-            entry["q_lift_deg"] = [round(float(np.degrees(v)), 1) for v in q_lift]
-            entry["q_retreat"] = [round(float(v), 5) for v in q_retreat]
-            entry["q_retreat_deg"] = [round(float(np.degrees(v)), 1) for v in q_retreat]
-            entry["valid"] = True
-            chain_seed = q_pre.copy()
-            prev_q_pre = q_pre.copy()
-        except Exception as e:
-            entry["valid"] = False
-            entry["error"] = str(e)
-            if selected:
-                all_selected_valid = False
+            out["q_pre"] = [round(float(v), 5) for v in q_pre]
+            out["q_pre_deg"] = [round(float(np.degrees(v)), 1) for v in q_pre]
+            out["q_grasp"] = [round(float(v), 5) for v in q_grasp]
+            out["q_grasp_deg"] = [round(float(np.degrees(v)), 1) for v in q_grasp]
+            out["q_lift"] = [round(float(v), 5) for v in q_lift]
+            out["q_lift_deg"] = [round(float(np.degrees(v)), 1) for v in q_lift]
+            out["q_retreat"] = [round(float(v), 5) for v in q_retreat]
+            out["q_retreat_deg"] = [round(float(np.degrees(v)), 1) for v in q_retreat]
+            out["valid"] = True
+        except Exception as exc:
+            out["valid"] = False
+            out["error"] = str(exc)
+        return out
+
+    lid_params = _resolve_rack_stage_params(rack_cfg, "lid") if two_stage else None
+
+    for idx, fl in enumerate(floors):
+        name = str(fl.get("name") or f"Floor {idx + 1}")
+        dz_m = float(fl.get("dz_m", 0.0))
+        enabled = bool(fl.get("enabled", True))
+        selected = (idx in explicit_set) if explicit_set is not None else enabled
+
+        dish_res = _compute_stage_pick_plan(dz_m, dish_params, chain_seed, prev_q_pre)
+        entry: dict[str, Any] = {
+            "index": idx,
+            "name": name,
+            "enabled": enabled,
+            "selected": selected,
+            **dish_res,
+        }
+        if selected:
+            selected_count += 1
+
+        if dish_res["valid"]:
+            q_dish_pre = np.asarray(dish_res["q_pre"], dtype=np.float64)
+            chain_seed = q_dish_pre.copy()
+            prev_q_pre = q_dish_pre.copy()
+
+        if two_stage:
+            lid_enabled = bool(fl.get("lid_enabled", True))
+            raw_lid_dz = fl.get("lid_dz_m")
+            lid_dz_m = float(raw_lid_dz) if raw_lid_dz is not None else (dz_m + 0.002)
+            entry["lid_enabled"] = lid_enabled
+            entry["lid_dz_m"] = round(lid_dz_m, 4)
+            if lid_enabled:
+                lid_seed = np.asarray(entry["q_pre"], dtype=np.float64) if entry["valid"] else chain_seed
+                lid_res = _compute_stage_pick_plan(lid_dz_m, lid_params or dish_params, lid_seed, None)
+                entry["lid_plan"] = lid_res
+                if not lid_res["valid"]:
+                    entry["valid"] = False
+                    lid_err = f"Lid: {lid_res['error']}"
+                    entry["error"] = f"{entry['error']} | {lid_err}" if entry.get("error") else lid_err
+
+        if selected and not entry["valid"]:
+            all_selected_valid = False
 
         results.append(entry)
 
@@ -1468,6 +1745,7 @@ class SystemState:
         self.well_plate_marker_xyz: Optional[list[float]] = None
         self.well_plate_computed_floors: Optional[dict[str, Any]] = None
         self.rack_step_event: threading.Event = threading.Event()
+        self.falcon_drop_rack: dict[str, Any] = _default_falcon_drop_rack()
         self.live_camera_K: Optional[np.ndarray] = None
         self.live_camera_D: Optional[np.ndarray] = None
 
@@ -1613,6 +1891,11 @@ class SystemState:
                     else:
                         self.well_plate_picking = _default_rack_picking_config(self.cfg, default_marker_id=2)
 
+                    if "falcon_drop_rack" in wps_doc and isinstance(wps_doc["falcon_drop_rack"], dict):
+                        self.falcon_drop_rack = _sanitize_falcon_drop_rack(wps_doc["falcon_drop_rack"])
+                    else:
+                        self.falcon_drop_rack = _default_falcon_drop_rack()
+
                     m_params = wps_doc.get("motion_parameters", {})
                     if "fixed_grasp_rpy" in m_params and isinstance(m_params["fixed_grasp_rpy"], dict):
                         self.fixed_grasp_rpy = dict(m_params["fixed_grasp_rpy"])
@@ -1650,6 +1933,7 @@ class SystemState:
                 self.pregrasp_config["enabled"] = ENABLE_PREGRASP
                 self.rack_picking = _default_rack_picking_config(self.cfg)
                 self.well_plate_picking = _default_rack_picking_config(self.cfg, default_marker_id=2)
+                self.falcon_drop_rack = _default_falcon_drop_rack()
                 self.log(f"Using default waypoints: {len(self.approach_waypoints)} approach, {len(self.retreat_waypoints)} retreat.")
 
     def save_waypoints_to_disk(self) -> bool:
@@ -1687,6 +1971,9 @@ class SystemState:
                 wps_doc["rack_picking"] = copy.deepcopy(getattr(self, "rack_picking", _default_rack_picking_config(self.cfg)))
                 wps_doc["well_plate_picking"] = copy.deepcopy(
                     getattr(self, "well_plate_picking", _default_rack_picking_config(self.cfg, default_marker_id=2))
+                )
+                wps_doc["falcon_drop_rack"] = copy.deepcopy(
+                    getattr(self, "falcon_drop_rack", _default_falcon_drop_rack())
                 )
 
                 with open(self.waypoints_cfg_path, "w", encoding="utf-8") as f:
@@ -2659,7 +2946,7 @@ class RobotWorker(threading.Thread):
                 action, data = self.command_queue.popleft()
 
                 # Block robot motions if robot is disabled or in teach mode
-                if action in ("grasp_queue", "macro_center", "safe_home", "ready_pose", "test_gripper", "start_auto_handeye", "run_fixed_sequence", "step_fixed_motion", "rack_scan", "rack_execute", "step_rack_picking"):
+                if action in ("grasp_queue", "macro_center", "safe_home", "ready_pose", "test_gripper", "start_auto_handeye", "run_fixed_sequence", "step_fixed_motion", "rack_scan", "rack_execute", "step_rack_picking", "test_drop_slot"):
                     with self.state.lock:
                         if not self.state.robot_enabled:
                             self.state.log_warning("Robot disabled. Enable robot first.", source="RobotWorker")
@@ -2692,6 +2979,8 @@ class RobotWorker(threading.Thread):
                         self._execute_rack_picking(data or {})
                     elif action == "step_rack_picking":
                         self.step_rack_picking()
+                    elif action == "test_drop_slot":
+                        self._execute_test_drop_slot(data or {})
                     elif action == "macro_center":
                         self._execute_macro_center(data)
                     elif action == "test_gripper":
@@ -2923,6 +3212,18 @@ class RobotWorker(threading.Thread):
             jaw_width = item.get("jaw_width_m", 0.03)
 
             with self.state.lock:
+                drop_enabled = bool(self.state.falcon_drop_rack.get("enabled", False))
+                slot_avail = _next_available_drop_slot(self.state.falcon_drop_rack) if drop_enabled else None
+            if drop_enabled and slot_avail is None:
+                self.state.log_warning(
+                    f"Stopping before {label} ({idx}/{total}): no empty enabled Falcon Drop Slots remaining. Reset slots before continuing.",
+                    source="RobotWorker",
+                )
+                with self.state.lock:
+                    self.state.status_detail = "Drop Rack Full (Reset Slots to Continue)"
+                break
+
+            with self.state.lock:
                 self.state.status_detail = f"Grasping {label} ({idx}/{total})"
 
             xg = float(p_base[0]) + insertion_depth
@@ -3099,12 +3400,44 @@ class RobotWorker(threading.Thread):
                         t_ret_pause_s += dt_p
                 t_retreat_s = max(0.0, (time.perf_counter() - t_ret0) - t_ret_pause_s)
 
-                # 6. Return to Ready Pose (Approach Waypoint 0) with open_at_ready=True
+                # 5b. Falcon Drop Rack sequential vertical placement (if enabled)
+                drop_executed = False
+                with self.state.lock:
+                    drop_cfg_snap = copy.deepcopy(self.state.falcon_drop_rack)
+                if drop_cfg_snap.get("enabled", False):
+                    if self.abort_event.is_set():
+                        raise ExecutionAborted("Emergency stop requested before Drop Rack placement.")
+                    avail = _next_available_drop_slot(drop_cfg_snap)
+                    if avail is None:
+                        raise RuntimeError("Falcon Drop Rack enabled but no empty slot available after retreat.")
+                    slot_idx, slot_dict = avail
+                    hover_dz = float(drop_cfg_snap.get("hover_dz_m", 0.06))
+                    slot_name = str(slot_dict.get("name") or f"Slot {slot_idx + 1}")
+                    with self.state.lock:
+                        self.state.status_detail = f"Dropping {label} into {slot_name}"
+                    self.state.log(f"  Falcon Drop Rack -> {slot_name} (hover +{hover_dz*1000:.0f}mm)...")
+                    self._run_drop_slot_sequence(
+                        ctrl=ctrl,
+                        driver=driver,
+                        dry=dry,
+                        slot_dict=slot_dict,
+                        hover_dz_m=hover_dz,
+                        open_gripper=True,
+                    )
+                    with self.state.lock:
+                        slots_live = self.state.falcon_drop_rack.get("slots", [])
+                        if 0 <= slot_idx < len(slots_live):
+                            slots_live[slot_idx]["occupied"] = True
+                            self.state.save_waypoints_to_disk()
+                    self.state.log_success(f"  Placed {label} into {slot_name}.")
+                    drop_executed = True
+
+                # 6. Return to Ready Pose (Approach Waypoint 0)
                 if self.abort_event.is_set():
                     raise ExecutionAborted("Emergency stop requested before returning to ready pose.")
                 t_rd0 = time.perf_counter()
                 self.state.log("  Returning to Ready Pose...")
-                _move_ready(ctrl, ready_cfg, grasp_driver=driver, open_at_ready=True, dry_run=dry, ready_open_m=self.state.gripper_ready_open_m, abort_event=self.abort_event)
+                _move_ready(ctrl, ready_cfg, grasp_driver=driver, open_at_ready=(not drop_executed), dry_run=dry, ready_open_m=self.state.gripper_ready_open_m, abort_event=self.abort_event)
                 t_ready_s = time.perf_counter() - t_rd0
                 completed_tubes += 1
 
@@ -3236,6 +3569,177 @@ class RobotWorker(threading.Thread):
             self.state.status_detail = "Live Camera Preview"
         if not self.state.queue:
             self.state.log_success("All queued grasps completed successfully!")
+
+    def _run_drop_slot_sequence(
+        self,
+        ctrl: Any,
+        driver: Any,
+        dry: bool,
+        slot_dict: dict[str, Any],
+        hover_dz_m: float,
+        open_gripper: bool = True,
+    ) -> None:
+        """Execute Joint-Space Pre-Drop -> Cartesian -Z Drop -> Open -> Cartesian +Z Retract."""
+        x = float(slot_dict["x"])
+        y = float(slot_dict["y"])
+        z = float(slot_dict["z"])
+        roll = float(slot_dict.get("roll", 0.0))
+        pitch = float(slot_dict.get("pitch", 0.0))
+        yaw = float(slot_dict.get("yaw", 0.0))
+        dur = max(0.2, float(slot_dict.get("duration", 2.0)))
+        desc_dur = max(0.2, float(slot_dict.get("descend_duration", 1.5)))
+        open_m = float(slot_dict.get("open_mm", 55)) / 1000.0
+        z_pre = round(z + max(0.0, float(hover_dz_m)), 4)
+
+        # Resolve Pre-Drop joints for Joint-Space travel (fallback to Cartesian if IK unavailable)
+        q_pre_arr: Optional[np.ndarray] = None
+        if isinstance(slot_dict.get("joints_pre"), (list, tuple)) and len(slot_dict["joints_pre"]) == 6:
+            cand = np.asarray(slot_dict["joints_pre"], dtype=np.float64)
+            if np.all(np.isfinite(cand)):
+                q_pre_arr = cand
+        if q_pre_arr is None and not dry:
+            try:
+                _, q_pre_list = _resolve_drop_slot_ik(slot_dict, hover_dz_m, q_seed=slot_dict.get("joints_drop"), ctrl=ctrl)
+                q_pre_arr = np.asarray(q_pre_list, dtype=np.float64)
+            except Exception:
+                q_pre_arr = None
+
+        # 1. Pre-Drop Hover (Joint Space)
+        self.state.log(f"    Drop Pre-Drop (+Z): ({x:.3f}, {y:.3f}, {z_pre:.3f}) [{dur:.1f}s]")
+        if not dry:
+            if q_pre_arr is not None:
+                eff_dur = _move_joints_min_jerk(ctrl, q_pre_arr, duration=dur, abort_event=self.abort_event)
+                _wait_motion(ctrl, eff_dur, abort_event=self.abort_event)
+            else:
+                ok_pre = ctrl.move_to_traj(x, y, z_pre, roll, pitch, yaw, duration=dur)
+                if ok_pre is False:
+                    raise RuntimeError("Cartesian fallback move to Drop Pre-Drop failed.")
+                _wait_motion(ctrl, dur, abort_event=self.abort_event)
+        else:
+            if self.abort_event.wait(timeout=min(dur, 0.12)):
+                raise ExecutionAborted("Emergency stop requested at Drop Pre-Drop.")
+
+        if self.abort_event.is_set():
+            raise ExecutionAborted("Emergency stop requested before Drop descend.")
+
+        # 2. Cartesian -Z Descend (when hover_dz_m > 0)
+        if hover_dz_m > 1e-6:
+            self.state.log(f"    Drop Descend (-Z): ({x:.3f}, {y:.3f}, {z:.3f}) [{desc_dur:.1f}s]")
+            if not dry:
+                ok_d = ctrl.move_to_traj(x, y, z, roll, pitch, yaw, duration=desc_dur)
+                if ok_d is False:
+                    raise RuntimeError("Cartesian -Z descend to Drop pose failed.")
+                _wait_motion(ctrl, desc_dur, abort_event=self.abort_event)
+            else:
+                if self.abort_event.wait(timeout=min(desc_dur, 0.12)):
+                    raise ExecutionAborted("Emergency stop requested during Drop descend.")
+
+        # 3. Open Gripper at Hole
+        if open_gripper:
+            self.state.log(f"    Drop Open Gripper ({round(open_m * 1000)} mm)")
+            if not dry:
+                _handle_waypoint_gripper(
+                    driver, "open", dry_run=False,
+                    ready_open_m=self.state.gripper_ready_open_m,
+                    gripper_open_m=open_m,
+                )
+            else:
+                if self.abort_event.wait(timeout=0.08):
+                    raise ExecutionAborted("Emergency stop requested at Drop open.")
+                _handle_waypoint_gripper(
+                    driver, "open", dry_run=True,
+                    ready_open_m=self.state.gripper_ready_open_m,
+                    gripper_open_m=open_m,
+                )
+
+        if self.abort_event.is_set():
+            raise ExecutionAborted("Emergency stop requested before Drop +Z retract.")
+
+        # 4. Cartesian +Z Retract Back to Pre-Drop
+        if hover_dz_m > 1e-6:
+            self.state.log(f"    Drop Retract (+Z): ({x:.3f}, {y:.3f}, {z_pre:.3f}) [{desc_dur:.1f}s]")
+            if not dry:
+                ok_r = ctrl.move_to_traj(x, y, z_pre, roll, pitch, yaw, duration=desc_dur)
+                if ok_r is False:
+                    raise RuntimeError("Cartesian +Z retract from Drop pose failed.")
+                _wait_motion(ctrl, desc_dur, abort_event=self.abort_event)
+            else:
+                if self.abort_event.wait(timeout=min(desc_dur, 0.12)):
+                    raise ExecutionAborted("Emergency stop requested during Drop retract.")
+
+    def _execute_test_drop_slot(self, options: dict[str, Any]) -> None:
+        """Safely test one Drop Slot motion step (pre_drop, descend, retract) without gripping."""
+        step = str((options or {}).get("step") or "pre_drop").strip().lower()
+        if step not in ("pre_drop", "descend", "retract"):
+            raise ValueError(f"Unsupported test_drop_slot step: {step!r}")
+        idx = int((options or {}).get("index", -1))
+
+        with self.state.lock:
+            slots = self.state.falcon_drop_rack.get("slots", [])
+            if not (0 <= idx < len(slots)):
+                raise ValueError(f"Drop slot index {idx} out of range.")
+            slot_dict = copy.deepcopy(slots[idx])
+            hover_dz = float(self.state.falcon_drop_rack.get("hover_dz_m", 0.06))
+            self.state.status = "executing"
+            self.state.status_detail = f"Testing {slot_dict.get('name', f'Slot {idx + 1}')} ({step})"
+            ctrl = self.state.controller
+            dry = self.state.dry_run or ctrl is None
+
+        self.abort_event.clear()
+        x = float(slot_dict["x"])
+        y = float(slot_dict["y"])
+        z = float(slot_dict["z"])
+        roll = float(slot_dict.get("roll", 0.0))
+        pitch = float(slot_dict.get("pitch", 0.0))
+        yaw = float(slot_dict.get("yaw", 0.0))
+        dur = max(0.2, float(slot_dict.get("duration", 2.0)))
+        desc_dur = max(0.2, float(slot_dict.get("descend_duration", 1.5)))
+        z_pre = round(z + max(0.0, hover_dz), 4)
+        slot_name = str(slot_dict.get("name") or f"Slot {idx + 1}")
+
+        try:
+            if step == "pre_drop":
+                q_pre_arr: Optional[np.ndarray] = None
+                if isinstance(slot_dict.get("joints_pre"), (list, tuple)) and len(slot_dict["joints_pre"]) == 6:
+                    q_pre_arr = np.asarray(slot_dict["joints_pre"], dtype=np.float64)
+                elif not dry:
+                    _, q_pre_list = _resolve_drop_slot_ik(slot_dict, hover_dz, q_seed=slot_dict.get("joints_drop"), ctrl=ctrl)
+                    q_pre_arr = np.asarray(q_pre_list, dtype=np.float64)
+                self.state.log(f"[TEST SLOT] {slot_name}: Go Pre-Drop ({x:.3f}, {y:.3f}, {z_pre:.3f})")
+                if not dry:
+                    if q_pre_arr is not None:
+                        eff = _move_joints_min_jerk(ctrl, q_pre_arr, duration=dur, abort_event=self.abort_event)
+                        _wait_motion(ctrl, eff, abort_event=self.abort_event)
+                    else:
+                        ok = ctrl.move_to_traj(x, y, z_pre, roll, pitch, yaw, duration=dur)
+                        if ok is False:
+                            raise RuntimeError("Pre-Drop move failed.")
+                        _wait_motion(ctrl, dur, abort_event=self.abort_event)
+                else:
+                    self.abort_event.wait(timeout=0.1)
+            elif step == "descend":
+                self.state.log(f"[TEST SLOT] {slot_name}: Descend -Z to Drop ({x:.3f}, {y:.3f}, {z:.3f})")
+                if not dry:
+                    ok = ctrl.move_to_traj(x, y, z, roll, pitch, yaw, duration=desc_dur)
+                    if ok is False:
+                        raise RuntimeError("Cartesian descend to Drop pose failed.")
+                    _wait_motion(ctrl, desc_dur, abort_event=self.abort_event)
+                else:
+                    self.abort_event.wait(timeout=0.1)
+            else:  # retract
+                self.state.log(f"[TEST SLOT] {slot_name}: Retract +Z to Pre-Drop ({x:.3f}, {y:.3f}, {z_pre:.3f})")
+                if not dry:
+                    ok = ctrl.move_to_traj(x, y, z_pre, roll, pitch, yaw, duration=desc_dur)
+                    if ok is False:
+                        raise RuntimeError("Cartesian retract +Z failed.")
+                    _wait_motion(ctrl, desc_dur, abort_event=self.abort_event)
+                else:
+                    self.abort_event.wait(timeout=0.1)
+            self.state.log_success(f"[TEST SLOT] {slot_name} ({step}) complete.")
+        finally:
+            with self.state.lock:
+                self.state.status = "live"
+                self.state.status_detail = "Live Camera Preview"
 
     def _execute_macro_center(self, tube_id: Optional[int]) -> None:
         self.state.check_and_reload_if_modified()
@@ -3895,7 +4399,12 @@ class RobotWorker(threading.Thread):
                 fname = bad["name"] if bad else "Selected floor"
                 raise ValueError(f"Pre-flight check failed on {fname}: {reason}")
 
-            # 3. Pre-flight validation for Post-Retreat Waypoints (transfer / place)
+            # 3. Pre-flight validation for Post-Retreat Waypoints (Dish + optional Lid queue)
+            two_stage = bool(rack_cfg.get("two_stage_mode", False))
+            seq_order = str(rack_cfg.get("sequence_order", "per_floor") or "per_floor").strip().lower()
+            stages = _build_rack_stage_sequence(selected_floors, two_stage=two_stage, sequence_order=seq_order)
+            has_lid_stage = any(sk == "lid" for _, sk in stages)
+
             post_retreat = copy.deepcopy(rack_cfg.get("post_retreat_waypoints", []))
             if not post_retreat:
                 raise ValueError(
@@ -3908,16 +4417,20 @@ class RobotWorker(threading.Thread):
                 pr_idx = bad_pr["index"] if bad_pr else 1
                 raise ValueError(f"Post-Retreat WP #{pr_idx} invalid: {pr_err}")
 
-            off = rack_cfg.get("offsets", {})
-            lift_z = max(0.0, float(off.get("lift_z_m", 0.005)))
-            has_lift = lift_z > 1e-6
-            n_steps = 5 if has_lift else 4
-            ret_step = 4 if has_lift else 3
-            pr_step = 5 if has_lift else 4
+            lid_post_retreat = copy.deepcopy(rack_cfg.get("lid_post_retreat_waypoints", []))
+            if has_lid_stage:
+                if not lid_post_retreat:
+                    raise ValueError(
+                        "Lid Post-Retreat Waypoints list is empty. Add lid-drop waypoints or uncheck 'Pick Lid' before running."
+                    )
+                lpr_check = self.validate_fixed_sequence_feasibility(lid_post_retreat)
+                if not lpr_check.get("all_valid", False):
+                    bad_lpr = next((d for d in lpr_check.get("details", []) if d.get("error")), None)
+                    lpr_err = bad_lpr["error"] if bad_lpr else "Lid Post-Retreat Waypoint validation failed."
+                    lpr_idx = bad_lpr["index"] if bad_lpr else 1
+                    raise ValueError(f"Lid Post-Retreat WP #{lpr_idx} invalid: {lpr_err}")
 
-            grp = rack_cfg.get("gripper", {})
-            open_m = float(grp.get("open_m", 0.080))
-            close_force_nm = float(grp.get("close_force_nm", 0.40))
+            dish_params = _resolve_rack_stage_params(rack_cfg, "dish")
             dur = rack_cfg.get("durations", {})
             t_to_pre = float(dur.get("move_to_pregrasp_s", 2.5))
             t_in = float(dur.get("slide_in_s", 1.8))
@@ -3925,20 +4438,38 @@ class RobotWorker(threading.Thread):
             t_out = float(dur.get("slide_out_s", 1.8))
 
             self.state.log(
-                f"{ltag} Starting Option B execution ({mode.upper()}) for {len(selected_floors)} floor(s), "
-                f"open={round(open_m * 1000)}mm, force={close_force_nm:.2f}Nm, lift={round(lift_z * 1000)}mm..."
+                f"{ltag} Starting Option B execution ({mode.upper()}, order={seq_order if two_stage else 'single'}) "
+                f"for {len(selected_floors)} floor(s) ({len(stages)} stage(s)), "
+                f"open={round(dish_params['open_m'] * 1000)}mm, force={dish_params['close_force_nm']:.2f}Nm, "
+                f"lift={round(dish_params['lift_z_m'] * 1000)}mm..."
             )
 
-            for fl in selected_floors:
+            for fl, stage_kind in stages:
                 if self.abort_event.is_set():
                     raise ExecutionAborted("Emergency stop requested before floor execution.")
 
-                fname = fl["name"]
-                pre = fl["pregrasp_pose"]
-                gr = fl["grasp_pose"]
-                lift = fl.get("lift_pose") or gr
-                ret = fl["retreat_pose"]
-                q_pre = np.asarray(fl["q_pre"], dtype=np.float64)
+                is_lid = (stage_kind == "lid")
+                pose_src = fl["lid_plan"] if (is_lid and isinstance(fl.get("lid_plan"), dict)) else fl
+                fname = (
+                    f"{fl['name']} [LID]"
+                    if (two_stage and is_lid)
+                    else (f"{fl['name']} [DISH]" if two_stage else fl["name"])
+                )
+                stage_params = _resolve_rack_stage_params(rack_cfg, stage_kind)
+                open_m = stage_params["open_m"]
+                close_force_nm = stage_params["close_force_nm"]
+                lift_z = stage_params["lift_z_m"]
+                has_lift = lift_z > 1e-6
+                n_steps = 5 if has_lift else 4
+                ret_step = 4 if has_lift else 3
+                pr_step = 5 if has_lift else 4
+                stage_pr = lid_post_retreat if is_lid else post_retreat
+
+                pre = pose_src["pregrasp_pose"]
+                gr = pose_src["grasp_pose"]
+                lift = pose_src.get("lift_pose") or gr
+                ret = pose_src["retreat_pose"]
+                q_pre = np.asarray(pose_src["q_pre"], dtype=np.float64)
 
                 # Step A: Joint-space move outside rack -> Pregrasp + Open gripper
                 if is_step:
@@ -4030,7 +4561,7 @@ class RobotWorker(threading.Thread):
                         raise ExecutionAborted("Emergency stop requested at Retreat.")
 
                 # Step E: Unified Post-Retreat Waypoints (Joint transit + optional Cartesian tight-hole placing)
-                for p_idx, pwp in enumerate(post_retreat):
+                for p_idx, pwp in enumerate(stage_pr):
                     if self.abort_event.is_set():
                         raise ExecutionAborted("Emergency stop requested before Post-Retreat Waypoint.")
                     q_pwp = np.asarray(pwp["joints"], dtype=np.float64)
@@ -4046,11 +4577,11 @@ class RobotWorker(threading.Thread):
 
                     if is_step:
                         self._wait_rack_step(
-                            f"{spfx}: {fname} ({pr_step}/{n_steps}): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} [{mode_tag}] (Grip: {pgrip or 'None'})"
+                            f"{spfx}: {fname} ({pr_step}/{n_steps}): Next Step -> Post-Retreat WP #{p_idx + 1}/{len(stage_pr)} [{mode_tag}] (Grip: {pgrip or 'None'})"
                         )
                     with self.state.lock:
                         self.state.status = "executing"
-                        self.state.status_detail = f"{spfx}: {fname} -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} [{mode_tag}]"
+                        self.state.status_detail = f"{spfx}: {fname} -> Post-Retreat WP #{p_idx + 1}/{len(stage_pr)} [{mode_tag}]"
                     if not dry:
                         if pmode == "cartesian":
                             cart_pwp = _compute_joint_fk_info(q_pwp, ctrl=ctrl)["cartesian"]
@@ -4550,6 +5081,7 @@ class StatusApiHandler(tornado.web.RequestHandler):
                 "rack_marker_xyz": state.rack_marker_xyz,
                 "well_plate_marker_detected": state.well_plate_marker_detected,
                 "well_plate_marker_xyz": state.well_plate_marker_xyz,
+                "falcon_drop_rack": _drop_rack_summary(state.falcon_drop_rack),
             }
         self.set_header("Content-Type", "application/json")
         self.write(json.dumps(data))
@@ -4594,7 +5126,7 @@ class ActionApiHandler(tornado.web.RequestHandler):
         action = body.get("action")
 
         # Block motion executions if robot is disabled or in teach mode
-        if action in ("grasp", "macro_center", "safe_home", "ready_pose", "test_gripper", "run_fixed_sequence", "step_fixed_sequence"):
+        if action in ("grasp", "macro_center", "safe_home", "ready_pose", "test_gripper", "run_fixed_sequence", "step_fixed_sequence", "test_drop_slot"):
             with state.lock:
                 if not state.robot_enabled:
                     state.log_warning("Robot disabled. Enable robot first.", source="RobotControl")
@@ -4718,6 +5250,26 @@ class ActionApiHandler(tornado.web.RequestHandler):
             robot_worker.submit("test_gripper", width_m)
             self.write(json.dumps({"success": True}))
 
+        elif action == "test_drop_slot":
+            with state.lock:
+                if state.status == "executing":
+                    self.set_status(409)
+                    self.write(json.dumps({"success": False, "error": "Robot is already executing a motion."}))
+                    return
+                idx = int(body.get("index", -1))
+                step = str(body.get("step") or "pre_drop").strip().lower()
+                slots = state.falcon_drop_rack.get("slots", [])
+                if step not in ("pre_drop", "descend", "retract"):
+                    self.set_status(400)
+                    self.write(json.dumps({"success": False, "error": f"Invalid test_drop_slot step: {step}"}))
+                    return
+                if not (0 <= idx < len(slots)):
+                    self.set_status(400)
+                    self.write(json.dumps({"success": False, "error": f"Drop slot index {idx} out of range."}))
+                    return
+            robot_worker.submit("test_drop_slot", {"index": idx, "step": step})
+            self.write(json.dumps({"success": True}))
+
         elif action == "unfreeze":
             with state.lock:
                 state.status = "live"
@@ -4823,6 +5375,8 @@ class WaypointsApiHandler(tornado.web.RequestHandler):
                 "retreat": state.retreat_waypoints,
                 "fixed_sequence": fixed_copy,
                 "fixed_sequence_fk": fixed_fk,
+                "falcon_drop_rack": copy.deepcopy(state.falcon_drop_rack),
+                "falcon_drop_summary": _drop_rack_summary(state.falcon_drop_rack),
                 "waypoints_file": state.waypoints_cfg_path.name,
                 "waypoints_file_path": str(state.waypoints_cfg_path),
             }
@@ -4850,6 +5404,95 @@ class WaypointsApiHandler(tornado.web.RequestHandler):
                         "retreat": state.retreat_waypoints,
                         "fixed_sequence": fixed_copy,
                         "fixed_sequence_fk": fixed_fk,
+                        "falcon_drop_rack": copy.deepcopy(state.falcon_drop_rack),
+                        "falcon_drop_summary": _drop_rack_summary(state.falcon_drop_rack),
+                        "file": state.waypoints_cfg_path.name,
+                    }))
+                    return
+
+                if action == "update_falcon_drop_rack":
+                    raw_cfg = body.get("falcon_drop_rack", {})
+                    san = _sanitize_falcon_drop_rack(raw_cfg)
+                    hover_dz = float(san["hover_dz_m"])
+                    prev_slots = state.falcon_drop_rack.get("slots", [])
+                    hover_changed = abs(hover_dz - float(state.falcon_drop_rack.get("hover_dz_m", 0.06))) > 1e-6
+                    resolve_all = bool(body.get("resolve_ik", False)) or hover_changed
+                    for s_i, sl in enumerate(san["slots"]):
+                        prev = prev_slots[s_i] if s_i < len(prev_slots) else None
+                        pose_changed = prev is None or any(
+                            abs(float(sl[k]) - float(prev.get(k, 0.0))) > 1e-6
+                            for k in ("x", "y", "z", "roll", "pitch", "yaw")
+                        )
+                        needs_ik = resolve_all or pose_changed or ("joints_drop" not in sl) or ("joints_pre" not in sl)
+                        if needs_ik and solve_ik is not None:
+                            q_drop, q_pre = _resolve_drop_slot_ik(sl, hover_dz, q_seed=sl.get("joints_drop"), ctrl=state.controller)
+                            sl["joints_drop"] = q_drop
+                            sl["joints_pre"] = q_pre
+                    state.falcon_drop_rack = san
+                    if body.get("save_to_disk", True):
+                        state.save_waypoints_to_disk()
+                    self.write(json.dumps({
+                        "success": True,
+                        "falcon_drop_rack": copy.deepcopy(state.falcon_drop_rack),
+                        "falcon_drop_summary": _drop_rack_summary(state.falcon_drop_rack),
+                        "file": state.waypoints_cfg_path.name,
+                    }))
+                    return
+
+                if action == "nudge_drop_slot":
+                    idx = int(body.get("index", -1))
+                    slots = state.falcon_drop_rack.get("slots", [])
+                    if not (0 <= idx < len(slots)):
+                        self.set_status(400)
+                        self.write(json.dumps({"success": False, "error": f"Drop slot index {idx} out of range."}))
+                        return
+                    axis = str(body.get("axis", ""))
+                    delta = float(body.get("delta", 0.0))
+                    hover_dz = float(state.falcon_drop_rack.get("hover_dz_m", 0.06))
+                    nudged_slot = _nudge_drop_slot_pose(slots[idx], axis, delta, hover_dz, ctrl=state.controller)
+                    slots[idx] = nudged_slot
+                    state.save_waypoints_to_disk()
+                    self.write(json.dumps({
+                        "success": True,
+                        "index": idx,
+                        "slot": copy.deepcopy(nudged_slot),
+                        "falcon_drop_rack": copy.deepcopy(state.falcon_drop_rack),
+                        "falcon_drop_summary": _drop_rack_summary(state.falcon_drop_rack),
+                        "file": state.waypoints_cfg_path.name,
+                    }))
+                    return
+
+                if action == "reset_drop_slots":
+                    for sl in state.falcon_drop_rack.get("slots", []):
+                        sl["occupied"] = False
+                    state.save_waypoints_to_disk()
+                    state.log("[DROP RACK] Reset all Falcon Drop Slots to Empty.")
+                    self.write(json.dumps({
+                        "success": True,
+                        "falcon_drop_rack": copy.deepcopy(state.falcon_drop_rack),
+                        "falcon_drop_summary": _drop_rack_summary(state.falcon_drop_rack),
+                        "file": state.waypoints_cfg_path.name,
+                    }))
+                    return
+
+                if action == "toggle_drop_slot_occupied":
+                    idx = int(body.get("index", -1))
+                    slots = state.falcon_drop_rack.get("slots", [])
+                    if not (0 <= idx < len(slots)):
+                        self.set_status(400)
+                        self.write(json.dumps({"success": False, "error": f"Drop slot index {idx} out of range."}))
+                        return
+                    if "occupied" in body and body["occupied"] is not None:
+                        slots[idx]["occupied"] = bool(body["occupied"])
+                    else:
+                        slots[idx]["occupied"] = not bool(slots[idx].get("occupied", False))
+                    state.save_waypoints_to_disk()
+                    self.write(json.dumps({
+                        "success": True,
+                        "index": idx,
+                        "slot": copy.deepcopy(slots[idx]),
+                        "falcon_drop_rack": copy.deepcopy(state.falcon_drop_rack),
+                        "falcon_drop_summary": _drop_rack_summary(state.falcon_drop_rack),
                         "file": state.waypoints_cfg_path.name,
                     }))
                     return
@@ -4868,12 +5511,14 @@ class WaypointsApiHandler(tornado.web.RequestHandler):
                     state.log("Waypoints updated in runtime memory.")
 
             self.write(json.dumps({"success": True, "message": "Waypoints updated successfully."}))
+        except (ValueError, RuntimeError) as ve:
+            state.log_warning(f"Waypoints validation/IK rejected: {ve}", source="WaypointsAPI")
+            self.set_status(400)
+            self.write(json.dumps({"success": False, "error": str(ve)}))
         except Exception as e:
             state.log_error(f"Waypoints API error: {e}", exc=e, source="WaypointsAPI")
             self.set_status(500)
-            self.write(json.dumps({"error": str(e)}))
-            self.set_status(500)
-            self.write(json.dumps({"error": str(e)}))
+            self.write(json.dumps({"success": False, "error": str(e)}))
 
 
 class ConfigApiHandler(tornado.web.RequestHandler):
@@ -5362,7 +6007,7 @@ class TeachApiHandler(tornado.web.RequestHandler):
                         state.retreat_waypoints.extend(items_to_commit)
                         state.save_waypoints_to_disk()
                         state.log_success(f"[TEACH] Added {len(items_to_commit)} waypoint(s) to Retreat sequence.")
-                    elif target in ("fixed_sequence", "rack_post_retreat", "well_plate_post_retreat"):
+                    elif target in ("fixed_sequence", "rack_post_retreat", "rack_lid_post_retreat", "well_plate_post_retreat"):
                         joint_items = []
                         for sw in state.staged_waypoints:
                             if sw.get("mode") == "joints" and isinstance(sw.get("joints"), (list, tuple)) and len(sw["joints"]) == 6:
@@ -5388,10 +6033,70 @@ class TeachApiHandler(tornado.web.RequestHandler):
                             state.well_plate_picking.setdefault("post_retreat_waypoints", []).extend(joint_items)
                             state.save_waypoints_to_disk()
                             state.log_success(f"[TEACH] Added {len(joint_items)} Joint-Space waypoint(s) to Well Plate Post-Retreat sequence.")
+                        elif target == "rack_lid_post_retreat":
+                            state.rack_picking.setdefault("lid_post_retreat_waypoints", []).extend(joint_items)
+                            state.save_waypoints_to_disk()
+                            state.log_success(f"[TEACH] Added {len(joint_items)} Joint-Space waypoint(s) to Rack Lid Post-Retreat sequence.")
                         else:
                             state.rack_picking.setdefault("post_retreat_waypoints", []).extend(joint_items)
                             state.save_waypoints_to_disk()
                             state.log_success(f"[TEACH] Added {len(joint_items)} Joint-Space waypoint(s) to Rack Post-Retreat sequence.")
+                    elif target == "falcon_drop_slots":
+                        existing_slots = state.falcon_drop_rack.setdefault("slots", [])
+                        hover_dz = float(state.falcon_drop_rack.get("hover_dz_m", 0.06))
+                        start_num = len(existing_slots) + 1
+                        new_slots = []
+                        for offset_i, sw in enumerate(state.staged_waypoints):
+                            q_seed: Optional[Any] = None
+                            if sw.get("mode") == "joints" and isinstance(sw.get("joints"), (list, tuple)) and len(sw["joints"]) == 6:
+                                q_seed = [float(v) for v in sw["joints"]]
+                                cref = sw.get("cartesian_ref") if isinstance(sw.get("cartesian_ref"), dict) else {}
+                                sx, sy, sz = float(cref.get("x", 0.35)), float(cref.get("y", 0.25)), float(cref.get("z", 0.22))
+                                sr, sp, syaw = float(cref.get("roll", 0.0)), float(cref.get("pitch", 0.0)), float(cref.get("yaw", 0.0))
+                                if joint_to_pose is not None:
+                                    try:
+                                        fk_p, fk_rpy = joint_to_pose(np.asarray(q_seed, dtype=np.float64))
+                                        sx, sy, sz = float(fk_p[0]), float(fk_p[1]), float(fk_p[2])
+                                        sr, sp, syaw = float(fk_rpy[0]), float(fk_rpy[1]), float(fk_rpy[2])
+                                    except Exception:
+                                        pass
+                            else:
+                                sx = float(sw.get("x", 0.35))
+                                sy = float(sw.get("y", 0.25))
+                                sz = float(sw.get("z", 0.22))
+                                sr = float(sw.get("roll", 0.0))
+                                sp = float(sw.get("pitch", 0.0))
+                                syaw = float(sw.get("yaw", 0.0))
+                                if isinstance(sw.get("joints_ref"), (list, tuple)) and len(sw["joints_ref"]) == 6:
+                                    q_seed = [float(np.radians(v)) for v in sw["joints_ref"]]
+
+                            open_mm = 55
+                            if sw.get("gripper") == "open" and sw.get("gripper_open_m") is not None:
+                                open_mm = int(round(float(sw["gripper_open_m"]) * 1000.0))
+
+                            cand_slot = _sanitize_drop_slot({
+                                "name": f"Slot {start_num + offset_i}",
+                                "x": sx,
+                                "y": sy,
+                                "z": sz,
+                                "roll": sr,
+                                "pitch": sp,
+                                "yaw": syaw,
+                                "duration": float(sw.get("duration", 2.0)),
+                                "descend_duration": 1.5,
+                                "open_mm": open_mm,
+                                "enabled": True,
+                                "occupied": False,
+                                "joints_drop": q_seed,
+                            }, index=start_num + offset_i - 1)
+                            if solve_ik is not None:
+                                q_drop, q_pre = _resolve_drop_slot_ik(cand_slot, hover_dz, q_seed=q_seed, ctrl=state.controller)
+                                cand_slot["joints_drop"] = q_drop
+                                cand_slot["joints_pre"] = q_pre
+                            new_slots.append(cand_slot)
+                        existing_slots.extend(new_slots)
+                        state.save_waypoints_to_disk()
+                        state.log_success(f"[TEACH] Added {len(new_slots)} Drop Slot(s) to Falcon Drop Rack (XYZ + RPY preserved).")
                     elif target == "ready_pose":
                         last_item = state.staged_waypoints[-1]
                         if last_item.get("mode") == "joints":
@@ -6046,6 +6751,7 @@ class RackApiHandler(tornado.web.RequestHandler):
             ctrl = state.controller
             rack_cfg = copy.deepcopy(getattr(state, pmeta["cfg_attr"]))
             post_fk = _compute_fixed_sequence_fk_list(rack_cfg.get("post_retreat_waypoints", []), ctrl=ctrl)
+            lid_post_fk = _compute_fixed_sequence_fk_list(rack_cfg.get("lid_post_retreat_waypoints", []), ctrl=ctrl)
             raw_xyz = getattr(state, pmeta["xyz_attr"], None)
             marker_xyz = list(raw_xyz) if raw_xyz is not None else None
             marker_det = bool(getattr(state, pmeta["detected_attr"], False))
@@ -6060,6 +6766,7 @@ class RackApiHandler(tornado.web.RequestHandler):
             "profile": pmeta["profile"],
             pmeta["yaml_key"]: rack_cfg,
             "post_retreat_waypoints_fk": post_fk,
+            "lid_post_retreat_waypoints_fk": lid_post_fk,
             "marker_detected": marker_det,
             "marker_xyz": marker_xyz,
             "computed_floors": plan,
@@ -6085,7 +6792,11 @@ class RackApiHandler(tornado.web.RequestHandler):
                         incoming = body["rack_picking"]
                     else:
                         incoming = body
-                    for key in ("marker", "scan_ready_pose", "approach_rpy", "offsets", "gripper", "durations", "seed_joints", "floors", "post_retreat_waypoints"):
+                    for key in (
+                        "two_stage_mode", "sequence_order", "lid_overrides",
+                        "marker", "scan_ready_pose", "approach_rpy", "offsets", "gripper", "durations",
+                        "seed_joints", "floors", "lid_post_retreat_waypoints", "post_retreat_waypoints",
+                    ):
                         if key in incoming:
                             if isinstance(incoming[key], dict) and isinstance(merged.get(key), dict):
                                 merged[key] = {**merged[key], **incoming[key]}
@@ -6096,6 +6807,7 @@ class RackApiHandler(tornado.web.RequestHandler):
                     )
                     setattr(state, pmeta["cfg_attr"], sanitized)
                     post_fk = _compute_fixed_sequence_fk_list(sanitized.get("post_retreat_waypoints", []), ctrl=state.controller)
+                    lid_post_fk = _compute_fixed_sequence_fk_list(sanitized.get("lid_post_retreat_waypoints", []), ctrl=state.controller)
                     raw_xyz = getattr(state, pmeta["xyz_attr"], None)
                     marker_xyz = list(raw_xyz) if raw_xyz is not None else None
                     plan = _compute_rack_floor_plan(marker_xyz, sanitized, ctrl=state.controller) if marker_xyz is not None else None
@@ -6107,6 +6819,7 @@ class RackApiHandler(tornado.web.RequestHandler):
                     "profile": pmeta["profile"],
                     cfg_key: sanitized,
                     "post_retreat_waypoints_fk": post_fk,
+                    "lid_post_retreat_waypoints_fk": lid_post_fk,
                     "computed_floors": plan,
                 }))
                 return
@@ -6148,14 +6861,17 @@ class RackApiHandler(tornado.web.RequestHandler):
                     if target_kind in ("xy_pregrasp", "all_floor"):
                         rack_cfg["offsets"]["dx_pre_m"] = round(float(cart["x"]) - xm, 4)
                         rack_cfg["offsets"]["dy_m"] = round(float(cart["y"]) - ym, 4)
-                    if target_kind in ("floor_z", "all_floor"):
+                    if target_kind in ("floor_z", "floor_lid_z", "all_floor"):
                         f_idx = int(body.get("floor_index", 0))
                         floors = rack_cfg.get("floors", [])
                         if not (0 <= f_idx < len(floors)):
                             self.set_status(400)
                             self.write(json.dumps({"success": False, "error": "Invalid floor_index."}))
                             return
-                        floors[f_idx]["dz_m"] = round(float(cart["z"]) - zm, 4)
+                        if target_kind == "floor_lid_z":
+                            floors[f_idx]["lid_dz_m"] = round(float(cart["z"]) - zm, 4)
+                        else:
+                            floors[f_idx]["dz_m"] = round(float(cart["z"]) - zm, 4)
                     sanitized = _sanitize_rack_picking_config(
                         rack_cfg, cfg=state.cfg, default_marker_id=pmeta["default_marker_id"]
                     )

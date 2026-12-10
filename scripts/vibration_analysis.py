@@ -98,12 +98,14 @@ class SynchronousVibrationRecorder:
         self.v_act_records: List[np.ndarray] = []
         self.tau_act_records: List[np.ndarray] = []
         self.phase_records: List[str] = []
+        self._pending_q_cmd: Optional[np.ndarray] = None
         self._lock = threading.Lock()
 
     def start_recording(self, initial_phase: str = "stationary") -> None:
         with self._lock:
             self._phase = initial_phase
             self._t_start = time.perf_counter()
+            self._pending_q_cmd = None
             self._active = True
 
     def set_phase(self, phase: str) -> None:
@@ -113,22 +115,81 @@ class SynchronousVibrationRecorder:
     def stop_recording(self) -> None:
         with self._lock:
             self._active = False
+            self._pending_q_cmd = None
+
+    def _read_arm_feedback(self, arm: Any) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Drain pending CAN RX frames (if supported) and read latest actuator state."""
+        try:
+            groups = getattr(arm, "groups", None)
+            if isinstance(groups, dict):
+                arm_grp = groups.get("arm")
+                poll_fn = getattr(arm_grp, "_poll_feedback", None)
+                if callable(poll_fn):
+                    poll_fn()
+            state = arm.get_state(request_feedback=False)
+            q_act = np.asarray(state[0][:self.num_joints], dtype=np.float64).copy()
+            v_act = (
+                np.asarray(state[1][:self.num_joints], dtype=np.float64).copy()
+                if len(state) > 1
+                else np.zeros(self.num_joints, dtype=np.float64)
+            )
+            tau_act = (
+                np.asarray(state[2][:self.num_joints], dtype=np.float64).copy()
+                if len(state) > 2
+                else np.zeros(self.num_joints, dtype=np.float64)
+            )
+            return q_act, v_act, tau_act
+        except Exception:
+            return None
+
+    def on_control_step(self, arm: Any, controller: Any, original_loop_cb: Any, dt: float) -> None:
+        """Execute one control tick with 1-tick TX/RX alignment.
+
+        At tick k, CAN RX polled *before* ``original_loop_cb`` reflects the physical
+        response to the command transmitted on tick k-1 (``_pending_q_cmd``). After
+        ``original_loop_cb`` finishes transmitting tick k's setpoint, ``controller._q_target``
+        is latched into ``_pending_q_cmd`` for pairing with tick k+1's RX feedback.
+        """
+        if not self._active:
+            original_loop_cb(arm, dt)
+            return
+
+        now = time.perf_counter() - self._t_start
+        fb = self._read_arm_feedback(arm)
+
+        with self._lock:
+            prev_cmd = self._pending_q_cmd
+            phase_now = self._phase
+
+        if fb is not None and prev_cmd is not None:
+            q_act, v_act, tau_act = fb
+            with self._lock:
+                if self._active:
+                    self.time_records.append(now)
+                    self.q_cmd_records.append(prev_cmd)
+                    self.q_act_records.append(q_act)
+                    self.v_act_records.append(v_act)
+                    self.tau_act_records.append(tau_act)
+                    self.phase_records.append(phase_now)
+
+        original_loop_cb(arm, dt)
+
+        q_next = getattr(controller, "_q_target", None)
+        if q_next is not None:
+            with self._lock:
+                if self._active:
+                    self._pending_q_cmd = np.asarray(q_next[:self.num_joints], dtype=np.float64).copy()
 
     def on_control_tick(self, arm: Any, q_cmd: np.ndarray) -> None:
-        """Called inside the control loop callback tick."""
+        """Backward-compatible single-point recorder tick."""
         if not self._active:
             return
 
         now = time.perf_counter() - self._t_start
-        # Read latest motor feedback from CAN RX queue (fast, non-blocking)
-        try:
-            state = arm.get_state(request_feedback=False)
-            q_act = state[0][:self.num_joints].copy()
-            v_act = state[1][:self.num_joints].copy() if len(state) > 1 else np.zeros(self.num_joints)
-            tau_act = state[2][:self.num_joints].copy() if len(state) > 2 else np.zeros(self.num_joints)
-        except Exception:
+        fb = self._read_arm_feedback(arm)
+        if fb is None:
             return
-
+        q_act, v_act, tau_act = fb
         cmd = np.asarray(q_cmd[:self.num_joints], dtype=np.float64).copy()
 
         with self._lock:
@@ -162,39 +223,95 @@ class SynchronousVibrationRecorder:
 # Terminal Reporting
 # ---------------------------------------------------------------------------
 
-def print_terminal_summary(dataset: VibrationDataset) -> None:
+def print_terminal_summary(
+    dataset: VibrationDataset,
+    report: Optional[Dict[str, Any]] = None,
+) -> None:
     """Print a clean, structured summary table directly in the terminal."""
-    metrics = generate_summary_report(dataset)
-    
-    print("\n" + "=" * 80)
+    metrics = report if report is not None else generate_summary_report(dataset)
+    dq = metrics.get("data_quality", {})
+    hp_hz = metrics.get("highpass_cutoff_hz", 2.0)
+
+    print("\n" + "=" * 100)
     print("  reBot Arm B601 — VIBRATION & TRACKING ANALYSIS SUMMARY")
-    print("=" * 80)
-    print(f"  Duration:      {metrics['duration_s']:.2f} s")
-    print(f"  Total Samples: {metrics['sample_count']}")
-    print(f"  Sampling Rate: {metrics['sampling_rate_hz']:.1f} Hz")
-    print("-" * 80)
-    print(f"  {'Joint':<8} | {'RMS (mrad)':<12} | {'P2P (mrad)':<12} | {'MaxDev (mrad)':<14} | {'Dominant Frequencies':<20}")
-    print("-" * 80)
+    print("=" * 100)
+    print(f"  Duration:      {metrics['duration_s']:.2f} s   |  Samples: {metrics['sample_count']}")
+    print(
+        f"  Sampling Rate: {dq.get('median_rate_hz', metrics['sampling_rate_hz']):.1f} Hz  "
+        f"(median dt={dq.get('median_dt_ms', 0.0):.2f} ms, jitter CV={dq.get('dt_jitter_cv_pct', 0.0):.1f}%, "
+        f"HP={hp_hz:.1f} Hz)"
+    )
+    print("-" * 100)
+    print(
+        f"  {'Joint':<8} | {'ErrRMS':<8} | {'Mean':<8} | {'ErrP2P':<8} | {'MaxDev':<8} | "
+        f"{'>2HzRMS':<8} | {'>2HzP2P':<8} | {'Flat%':<6} | {'>2Hz Peaks':<16}"
+    )
+    print("-" * 100)
 
     for j_name, j_data in metrics["joints"].items():
-        freqs_str = ", ".join(f"{f:.1f}Hz" for f in j_data["dominant_frequencies_hz"][:3]) or "None"
+        vib_freqs = j_data.get("vib_dominant_frequencies_hz") or j_data.get("dominant_frequencies_hz") or []
+        freqs_str = ", ".join(f"{f:.1f}Hz" for f in vib_freqs[:3]) or "None"
         print(
-            f"  {j_name:<8} | {j_data['rms_mrad']:<12.3f} | {j_data['p2p_mrad']:<12.3f} | "
-            f"{j_data['max_dev_mrad']:<14.3f} | {freqs_str:<20}"
+            f"  {j_name:<8} | {j_data['rms_mrad']:<8.3f} | {j_data['mean_mrad']:<+8.3f} | "
+            f"{j_data['p2p_mrad']:<8.3f} | {j_data['max_dev_mrad']:<8.3f} | "
+            f"{j_data.get('vib_rms_mrad', 0.0):<8.3f} | {j_data.get('vib_p2p_mrad', 0.0):<8.3f} | "
+            f"{j_data.get('flat_while_moving_pct', 0.0):<6.1f} | {freqs_str:<16}"
         )
 
     if "cartesian" in metrics:
-        print("-" * 80)
-        print("  Cartesian Tool-Tip Deviations (Forward Kinematics):")
-        print("-" * 80)
-        print(f"  {'Axis':<8} | {'RMS (mm)':<12} | {'P2P (mm)':<12} | {'MaxDev (mm)':<14}")
-        print("-" * 80)
+        print("-" * 100)
+        print("  Cartesian Tool-Tip Deviations (Forward Kinematics, zero-referenced):")
+        print("-" * 100)
+        print(
+            f"  {'Axis':<8} | {'ErrRMS(mm)':<11} | {'Mean(mm)':<10} | {'ErrP2P(mm)':<11} | "
+            f"{'MaxDev(mm)':<11} | {'>2HzRMS':<9} | {'>2HzP2P':<9}"
+        )
+        print("-" * 100)
         for ax_name, ax_data in metrics["cartesian"].items():
             print(
-                f"  {ax_name:<8} | {ax_data['rms_mm']:<12.3f} | {ax_data['p2p_mm']:<12.3f} | {ax_data['max_dev_mm']:<14.3f}"
+                f"  {ax_name:<8} | {ax_data['rms_mm']:<11.3f} | {ax_data['mean_mm']:<+10.3f} | "
+                f"{ax_data['p2p_mm']:<11.3f} | {ax_data['max_dev_mm']:<11.3f} | "
+                f"{ax_data.get('vib_rms_mm', 0.0):<9.3f} | {ax_data.get('vib_p2p_mm', 0.0):<9.3f}"
             )
 
-    print("=" * 80 + "\n")
+    regimes = metrics.get("regime_summary", {})
+    if regimes:
+        print("-" * 100)
+        print("  Motion Regime Summary (Moving vs Holding):")
+        for r_name in ("moving", "holding"):
+            if r_name in regimes:
+                r = regimes[r_name]
+                z_str = f", Z>2HzP2P={r['cart_z_vib_p2p_mm']:.3f}mm" if "cart_z_vib_p2p_mm" in r else ""
+                print(
+                    f"    {r_name:<8}: dur={r['approx_duration_s']:.2f}s | J4 ErrRMS={r['j4_rms_mrad']:.3f}mrad, "
+                    f">2HzRMS={r['j4_vib_rms_mrad']:.3f}mrad, >2HzP2P={r['j4_vib_p2p_mrad']:.3f}mrad{z_str}"
+                )
+
+    phases = metrics.get("phases", [])
+    if phases:
+        print("-" * 100)
+        print("  Per-Phase Joint 4 & Z Summary:")
+        print(
+            f"  {'Phase':<24} | {'State':<8} | {'Dur(s)':<7} | {'J4ErrRMS':<9} | "
+            f"{'J4>2HzP2P':<10} | {'J4Flat%':<8} | {'Z>2HzP2P(mm)':<12}"
+        )
+        print("-" * 100)
+        for p in phases:
+            z_p2p = f"{p['cart_z_vib_p2p_mm']:.3f}" if "cart_z_vib_p2p_mm" in p else "N/A"
+            print(
+                f"  {p['phase'][:24]:<24} | {p['state']:<8} | {p['duration_s']:<7.2f} | "
+                f"{p['j4_rms_mrad']:<9.3f} | {p['j4_vib_p2p_mrad']:<10.3f} | "
+                f"{p['j4_flat_pct']:<8.1f} | {z_p2p:<12}"
+            )
+
+    warnings = dq.get("warnings", [])
+    if warnings:
+        print("-" * 100)
+        print("  [DATA QUALITY WARNINGS]")
+        for w in warnings:
+            print(f"    ! {w}")
+
+    print("=" * 100 + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -221,32 +338,32 @@ def process_and_save_dataset(
     print(f"[Analysis] Saving full time-series data to: {csv_path}")
     save_vibration_csv(dataset, csv_path)
 
-    # 3. Save Summary Reports (Text and JSON)
+    # 3. Compute canonical summary report once and save (Text and JSON)
     txt_path = output_dir / "vibration_summary.txt"
     json_path = output_dir / "vibration_metrics.json"
     print(f"[Analysis] Saving summary report to: {txt_path}")
-    save_summary_report(dataset, txt_path, json_path)
+    report = save_summary_report(dataset, txt_path, json_path)
 
-    # 4. Generate Visualizations
+    # 4. Generate Visualizations (sharing the exact same report metrics)
     plot1 = output_dir / "joint_tracking_errors.png"
     print(f"[Analysis] Generating joint tracking plot: {plot1.name}")
-    plot_joint_tracking(dataset, plot1)
+    plot_joint_tracking(dataset, plot1, report=report)
 
     if dataset.cart_cmd is not None:
         plot2 = output_dir / "cartesian_xyz_tracking.png"
         print(f"[Analysis] Generating Cartesian tracking plot: {plot2.name}")
-        plot_cartesian_tracking(dataset, plot2)
+        plot_cartesian_tracking(dataset, plot2, report=report)
 
     plot3 = output_dir / "joint_vibration_fft.png"
     print(f"[Analysis] Generating FFT spectral analysis plot: {plot3.name}")
-    plot_fft_spectra(dataset, plot3)
+    plot_fft_spectra(dataset, plot3, report=report)
 
     plot4 = output_dir / "vibration_dashboard.png"
     print(f"[Analysis] Generating consolidated dashboard: {plot4.name}")
-    plot_overview_dashboard(dataset, plot4)
+    plot_overview_dashboard(dataset, plot4, report=report)
 
     # 5. Display terminal summary
-    print_terminal_summary(dataset)
+    print_terminal_summary(dataset, report=report)
     print(f"[Analysis] All analysis artifacts successfully saved to:\n  -> {output_dir.resolve()}\n")
 
 
@@ -333,6 +450,7 @@ def _extract_rack_durations(rack_cfg: Dict[str, Any]) -> Dict[str, Any]:
     dur = rack_cfg.get("durations", {}) or {}
     scan_pose = rack_cfg.get("scan_ready_pose", {}) or {}
     post_retreat = rack_cfg.get("post_retreat_waypoints", []) or []
+    lid_post_retreat = rack_cfg.get("lid_post_retreat_waypoints", []) or []
 
     def _pos_float(raw: Any, default: float) -> float:
         try:
@@ -342,6 +460,7 @@ def _extract_rack_durations(rack_cfg: Dict[str, Any]) -> Dict[str, Any]:
         return val if (np.isfinite(val) and val > 0.0) else default
 
     post_durations = [_pos_float(pwp.get("duration", 2.0), 2.0) for pwp in post_retreat if isinstance(pwp, dict)]
+    lid_post_durations = [_pos_float(pwp.get("duration", 2.0), 2.0) for pwp in lid_post_retreat if isinstance(pwp, dict)]
     return {
         "scan_ready_s": _pos_float(scan_pose.get("duration", 3.0), 3.0),
         "scan_settle_s": 0.25,
@@ -350,6 +469,7 @@ def _extract_rack_durations(rack_cfg: Dict[str, Any]) -> Dict[str, Any]:
         "lift_z_s": _pos_float(dur.get("lift_z_s", 0.8), 0.8),
         "slide_out_s": _pos_float(dur.get("slide_out_s", 1.8), 1.8),
         "settle_s": 0.4,
+        "lid_post_retreat_durations_s": lid_post_durations,
         "post_retreat_durations_s": post_durations,
     }
 
@@ -379,26 +499,30 @@ def _run_rack_motion_sequence(
 ) -> None:
     """Execute Pregrasp -> +X Grasp -> +Z Lift -> -X Retreat (plus optional full-cycle scan/post-retreat) mirroring web_grasp_gui.py."""
     from scripts.web_grasp_gui import (
+        _build_rack_stage_sequence,
         _clamp_finite_float,
         _compute_joint_fk_info,
         _move_joints_min_jerk,
         _move_ready,
         _normalize_waypoint_motion_mode,
+        _resolve_rack_stage_params,
         _wait_motion,
     )
 
     for tag, rack_cfg, marker_xyz, selected_floors in profiles:
-        off = rack_cfg.get("offsets", {})
-        lift_z = max(0.0, float(off.get("lift_z_m", 0.005)))
+        two_stage = bool(rack_cfg.get("two_stage_mode", False))
+        seq_order = str(rack_cfg.get("sequence_order", "per_floor") or "per_floor").strip().lower()
+        stages = _build_rack_stage_sequence(selected_floors, two_stage=two_stage, sequence_order=seq_order)
         timings = _extract_rack_durations(rack_cfg)
         t_to_pre = timings["move_to_pregrasp_s"]
         t_in = timings["slide_in_s"]
         t_lift = timings["lift_z_s"]
         t_out = timings["slide_out_s"]
         scan_pose = rack_cfg.get("scan_ready_pose", {}) or {}
+        lid_post_retreat = rack_cfg.get("lid_post_retreat_waypoints", []) or []
         post_retreat = rack_cfg.get("post_retreat_waypoints", []) or []
 
-        print(f"[{tag}] Marker Ref XYZ={marker_xyz} | Running {len(selected_floors)} floor(s)...")
+        print(f"[{tag}] Marker Ref XYZ={marker_xyz} | Running {len(selected_floors)} floor(s), {len(stages)} stage(s)...")
         if full_cycle and scan_pose:
             recorder.set_phase(f"{tag}_scan_ready")
             print(
@@ -408,14 +532,21 @@ def _run_rack_motion_sequence(
             _move_ready(controller, scan_pose, open_at_ready=False, dry_run=False)
             time.sleep(timings["scan_settle_s"])
 
-        for fl in selected_floors:
-            f_tag = f"{tag}_f{int(fl['index']) + 1}"
-            fname = fl["name"]
-            pre = fl["pregrasp_pose"]
-            gr = fl["grasp_pose"]
-            lift = fl.get("lift_pose") or gr
-            ret = fl["retreat_pose"]
-            q_pre = np.asarray(fl["q_pre"], dtype=np.float64)
+        for fl, stage_kind in stages:
+            is_lid = (stage_kind == "lid")
+            pose_src = fl["lid_plan"] if (is_lid and isinstance(fl.get("lid_plan"), dict)) else fl
+            stage_suffix = "_lid" if (two_stage and is_lid) else ("_dish" if two_stage else "")
+            f_tag = f"{tag}_f{int(fl['index']) + 1}{stage_suffix}"
+            fname = f"{fl['name']} [LID]" if (two_stage and is_lid) else (f"{fl['name']} [DISH]" if two_stage else fl["name"])
+            lift_z = _resolve_rack_stage_params(rack_cfg, stage_kind)["lift_z_m"]
+            stage_pr = lid_post_retreat if is_lid else post_retreat
+            stage_pr_durs = timings["lid_post_retreat_durations_s"] if is_lid else timings["post_retreat_durations_s"]
+
+            pre = pose_src["pregrasp_pose"]
+            gr = pose_src["grasp_pose"]
+            lift = pose_src.get("lift_pose") or gr
+            ret = pose_src["retreat_pose"]
+            q_pre = np.asarray(pose_src["q_pre"], dtype=np.float64)
 
             recorder.set_phase(f"{f_tag}_to_pregrasp")
             print(f"  [{f_tag}] {fname}: Joint -> Pregrasp ({pre['x']:.3f}, {pre['y']:.3f}, {pre['z']:.3f}) [{t_to_pre:.1f}s]")
@@ -442,7 +573,7 @@ def _run_rack_motion_sequence(
             _wait_motion(controller, t_out)
 
             if full_cycle:
-                for p_idx, (pwp, pdur) in enumerate(zip(post_retreat, timings["post_retreat_durations_s"])):
+                for p_idx, (pwp, pdur) in enumerate(zip(stage_pr, stage_pr_durs)):
                     q_pwp = np.asarray(pwp["joints"], dtype=np.float64)
                     pmode = _normalize_waypoint_motion_mode(pwp.get("motion_mode"))
                     psettle = _clamp_finite_float(pwp.get("settle_s"), 0.0, 0.0, 5.0, 2)
@@ -450,7 +581,7 @@ def _run_rack_motion_sequence(
                     if pmode == "cartesian":
                         cart_pwp = _compute_joint_fk_info(q_pwp, ctrl=controller)["cartesian"]
                         print(
-                            f"  [{f_tag}] {fname}: Cartesian -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} "
+                            f"  [{f_tag}] {fname}: Cartesian -> Post-Retreat WP #{p_idx + 1}/{len(stage_pr)} "
                             f"({cart_pwp['x']:.3f}, {cart_pwp['y']:.3f}, {cart_pwp['z']:.3f}) [{pdur:.1f}s]"
                         )
                         if not controller.move_to_traj(
@@ -465,7 +596,7 @@ def _run_rack_motion_sequence(
                             raise RuntimeError(f"[{f_tag}] Cartesian Post-Retreat WP #{p_idx + 1} planning failed.")
                         _wait_motion(controller, pdur)
                     else:
-                        print(f"  [{f_tag}] {fname}: Joint -> Post-Retreat WP #{p_idx + 1}/{len(post_retreat)} [{pdur:.1f}s]")
+                        print(f"  [{f_tag}] {fname}: Joint -> Post-Retreat WP #{p_idx + 1}/{len(stage_pr)} [{pdur:.1f}s]")
                         eff_pwp = _move_joints_min_jerk(controller, q_pwp, duration=pdur)
                         _wait_motion(controller, eff_pwp)
                     if psettle > 0.0:
@@ -500,7 +631,11 @@ def execute_dry_run(
 
     if target_pose_mode in ("petri", "well_plate", "both_racks"):
         from reBotArm_control_py.kinematics import compute_fk, load_robot_model, pad_q_for_model
-        from scripts.web_grasp_gui import _pose_to_seeded_joints
+        from scripts.web_grasp_gui import (
+            _build_rack_stage_sequence,
+            _pose_to_seeded_joints,
+            _resolve_rack_stage_params,
+        )
 
         wp_path = waypoints_path or (PROJECT_ROOT / "config" / "waypoints.yaml")
         profiles = _prepare_rack_vibration_profiles(
@@ -557,8 +692,11 @@ def execute_dry_run(
                 t_lift = timings["lift_z_s"]
                 t_out = timings["slide_out_s"]
                 settle_s = timings["settle_s"]
-                lift_z = max(0.0, float(rack_cfg.get("offsets", {}).get("lift_z_m", 0.005)))
+                two_stage = bool(rack_cfg.get("two_stage_mode", False))
+                seq_order = str(rack_cfg.get("sequence_order", "per_floor") or "per_floor").strip().lower()
+                stages = _build_rack_stage_sequence(selected_floors, two_stage=two_stage, sequence_order=seq_order)
                 scan_pose = rack_cfg.get("scan_ready_pose", {}) or {}
+                lid_post_retreat = rack_cfg.get("lid_post_retreat_waypoints", []) or []
                 post_retreat = rack_cfg.get("post_retreat_waypoints", []) or []
 
                 if full_cycle and scan_pose:
@@ -575,16 +713,23 @@ def execute_dry_run(
                     )
                     q_cur, p_cur = q_scan, p_scan
 
-                for fl in selected_floors:
-                    f_tag = f"{tag}_f{int(fl['index']) + 1}"
-                    qp = np.asarray(fl["q_pre"], dtype=np.float64)
-                    qg = np.asarray(fl["q_grasp"], dtype=np.float64)
-                    ql = np.asarray(fl["q_lift"], dtype=np.float64)
-                    qr = np.asarray(fl["q_retreat"], dtype=np.float64)
-                    pp = np.array([fl["pregrasp_pose"]["x"], fl["pregrasp_pose"]["y"], fl["pregrasp_pose"]["z"]], dtype=np.float64)
-                    pg = np.array([fl["grasp_pose"]["x"], fl["grasp_pose"]["y"], fl["grasp_pose"]["z"]], dtype=np.float64)
-                    pl = np.array([fl["lift_pose"]["x"], fl["lift_pose"]["y"], fl["lift_pose"]["z"]], dtype=np.float64)
-                    pr = np.array([fl["retreat_pose"]["x"], fl["retreat_pose"]["y"], fl["retreat_pose"]["z"]], dtype=np.float64)
+                for fl, stage_kind in stages:
+                    is_lid = (stage_kind == "lid")
+                    pose_src = fl["lid_plan"] if (is_lid and isinstance(fl.get("lid_plan"), dict)) else fl
+                    stage_suffix = "_lid" if (two_stage and is_lid) else ("_dish" if two_stage else "")
+                    f_tag = f"{tag}_f{int(fl['index']) + 1}{stage_suffix}"
+                    lift_z = _resolve_rack_stage_params(rack_cfg, stage_kind)["lift_z_m"]
+                    stage_pr = lid_post_retreat if is_lid else post_retreat
+                    stage_pr_durs = timings["lid_post_retreat_durations_s"] if is_lid else timings["post_retreat_durations_s"]
+
+                    qp = np.asarray(pose_src["q_pre"], dtype=np.float64)
+                    qg = np.asarray(pose_src["q_grasp"], dtype=np.float64)
+                    ql = np.asarray(pose_src["q_lift"], dtype=np.float64)
+                    qr = np.asarray(pose_src["q_retreat"], dtype=np.float64)
+                    pp = np.array([pose_src["pregrasp_pose"]["x"], pose_src["pregrasp_pose"]["y"], pose_src["pregrasp_pose"]["z"]], dtype=np.float64)
+                    pg = np.array([pose_src["grasp_pose"]["x"], pose_src["grasp_pose"]["y"], pose_src["grasp_pose"]["z"]], dtype=np.float64)
+                    pl = np.array([pose_src["lift_pose"]["x"], pose_src["lift_pose"]["y"], pose_src["lift_pose"]["z"]], dtype=np.float64)
+                    pr = np.array([pose_src["retreat_pose"]["x"], pose_src["retreat_pose"]["y"], pose_src["retreat_pose"]["z"]], dtype=np.float64)
                     _append_motion_with_settle(q_cur, qp, p_cur, pp, t_pre, f"{f_tag}_to_pregrasp", settle_s)
                     _append_motion_with_settle(qp, qg, pp, pg, t_in, f"{f_tag}_slide_in_x", settle_s)
                     if lift_z > 1e-6:
@@ -595,7 +740,7 @@ def execute_dry_run(
                     q_cur, p_cur = qr, pr
 
                     if full_cycle:
-                        for p_idx, (pwp, pdur) in enumerate(zip(post_retreat, timings["post_retreat_durations_s"])):
+                        for p_idx, (pwp, pdur) in enumerate(zip(stage_pr, stage_pr_durs)):
                             q_pwp = np.asarray(pwp["joints"], dtype=np.float64)
                             p_pwp = np.asarray(compute_fk(pin_model, pad_q_for_model(pin_model, q_pwp, 6))[0], dtype=np.float64)
                             extra_settle = max(0.0, float(pwp.get("settle_s") or 0.0))
@@ -795,12 +940,11 @@ def execute_robot_test(
         rebotarm = RebotArm()
         controller = RebotArmEndPose(rebotarm, dt=0.005, arm_control_mode=effective_arm_mode)
 
-        # Hook the control loop callback to record data synchronously
+        # Hook the control loop callback with 1-tick TX/RX alignment
         original_loop_cb = controller._loop_cb
 
         def instrumented_loop_cb(arm_obj: RebotArm, dt: float) -> None:
-            original_loop_cb(arm_obj, dt)
-            recorder.on_control_tick(arm_obj, controller._q_target)
+            recorder.on_control_step(arm_obj, controller, original_loop_cb, dt)
 
         controller._loop_cb = instrumented_loop_cb
 

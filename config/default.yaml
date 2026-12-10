@@ -1,6 +1,6 @@
 camera:
   type: webcam
-  id: 4
+  id: 7
   serial: null
   color_width: 1280
   color_height: 720
@@ -24,7 +24,7 @@ calibration:
     max_attempts: 60
   hand_eye_compensation_m:
     x: 0.01
-    y: 0.01
+    y: 0.005
     z: 0
 detection:
   conf_threshold: 0.5
@@ -32,15 +32,15 @@ detection:
 robot:
   repo_root: null
   gripper:
-    ready_open_m: 0.055
+    ready_open_m: 0.035
     close_offset_m: 0.01
-    fixed_close_m: 0.03
+    fixed_close_m: 0.07
     dm:
       angle_open: 5.4
       counterclockwise: true
       tau_max: 1.5
-      close_torque: 0.5
-      default_force: 0.3
+      close_torque: 1.0
+      default_force: 0.7
     rs:
       angle_open: 5.0
       counterclockwise: false
@@ -149,11 +149,11 @@ yolo:
 grasp_pipeline:
   infer_every_live: 1
   grasp:
-    table_z_m: 0.17
+    table_z_m: 0.18
     depth_quantile: 0.5
     pregrasp_offset_m: 0.15
-    insertion_depth_m: 0
-    grasp_z_offset_m: -0.01
+    insertion_depth_m: -0.07
+    grasp_z_offset_m: 0
     min_base_z_m: 0.0
 graspnet:
   checkpoint: checkpoint-rs.tar

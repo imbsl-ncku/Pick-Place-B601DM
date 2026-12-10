@@ -970,6 +970,11 @@ class TestWebGraspGuiApi(tornado.testing.AsyncHTTPTestCase):
         self.assertIn("startFixedWpPointerDrag", body)
         self.assertIn("moveFixedWaypoint", body)
         self.assertNotIn("wp-move-btn", body)
+        # Rack / Well Plate Post-Retreat Cartesian Nudge Pad & Neighbor XY Sync hooks
+        self.assertIn("nudgeRackPostRetreatWp", body)
+        self.assertIn("setRackPrNudgeStep", body)
+        self.assertIn("toggleRackPrSyncNeighborXy", body)
+        self.assertIn("edit-${m.qId}-fk-preview", body)
 
     def test_config_api_read_and_write(self) -> None:
         """GET and POST /api/config can read and save configuration parameters safely."""
@@ -3276,11 +3281,13 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.state.grasp_driver = mock_driver
             self.state.dry_run = False
             self.state.robot_enabled = True
+            from scripts.vibration_analysis import _infer_marker_xyz_from_seed
+            self.state.rack_picking["two_stage_mode"] = False
             self.state.rack_picking["post_retreat_waypoints"] = mixed_pr
             self.state.rack_picking["floors"] = [{"name": "Floor 1", "dz_m": -0.04, "enabled": True}]
             self.state.rack_picking["offsets"]["lift_z_m"] = 0.01
             self.state.rack_marker_detected = True
-            self.state.rack_marker_xyz = [0.333, 0.170, 0.270]
+            self.state.rack_marker_xyz = _infer_marker_xyz_from_seed(self.state.rack_picking)
             self.state.rack_computed_floors = None
 
             fk_insert = _compute_joint_fk_info(np.asarray(gen_wps[1]["joints"], dtype=np.float64))["cartesian"]
@@ -3321,6 +3328,360 @@ class TestCalibrationTabsAndApis(tornado.testing.AsyncHTTPTestCase):
             self.state.rack_marker_xyz = orig_xyz
             self.state.rack_computed_floors = orig_floors
             self.state.active_overlay_mode = "station"
+
+    def test_two_stage_lid_and_dish_picking_queues_and_apis(self) -> None:
+        """Verify unified Lid + Dish floors, dual queues, per_floor vs lids_first ordering, lid_overrides, Teach export, and live Z capture."""
+        from scripts.vibration_analysis import _infer_marker_xyz_from_seed
+        from scripts.web_grasp_gui import _compute_rack_floor_plan, _sanitize_rack_picking_config
+
+        orig_wps_text = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_rack = copy.deepcopy(self.state.rack_picking)
+        orig_ctrl = self.state.controller
+        orig_driver = self.state.grasp_driver
+        orig_dry = self.state.dry_run
+        orig_enabled = self.state.robot_enabled
+        orig_det = self.state.rack_marker_detected
+        orig_xyz = self.state.rack_marker_xyz
+        orig_floors = self.state.rack_computed_floors
+        orig_staged = copy.deepcopy(self.state.staged_waypoints)
+        try:
+            # 1. Verify migrated waypoints.yaml on disk loads cleanly in two-stage mode
+            loaded_cfg = copy.deepcopy(self.state.rack_picking)
+            self.assertTrue(loaded_cfg["two_stage_mode"])
+            self.assertEqual(loaded_cfg["sequence_order"], "per_floor")
+            self.assertEqual(len(loaded_cfg["floors"]), 3)
+            self.assertEqual(loaded_cfg["floors"][0]["lid_dz_m"], -0.009)
+            self.assertEqual(loaded_cfg["floors"][0]["dz_m"], -0.01)
+
+            # 2. Verify sanitizer handles lid_overrides, lid_post_retreat_waypoints, and IK plan builds both lid_plan + dish
+            cfg_two = _sanitize_rack_picking_config({
+                **loaded_cfg,
+                "two_stage_mode": True,
+                "sequence_order": "per_floor",
+                "lid_overrides": {"close_force_nm": 0.22, "lift_z_m": 0.012, "open_m": 0.088},
+                "floors": [
+                    {"name": "Floor 1", "lid_dz_m": -0.008, "lid_enabled": True, "dz_m": -0.010, "enabled": True},
+                    {"name": "Floor 2", "lid_dz_m": -0.047, "lid_enabled": False, "dz_m": -0.049, "enabled": True},
+                ],
+                "lid_post_retreat_waypoints": [
+                    {"joints": loaded_cfg["seed_joints"], "duration": 1.2, "gripper": "open", "gripper_open_m": 0.085}
+                ],
+                "post_retreat_waypoints": [
+                    {"joints": loaded_cfg["seed_joints"], "duration": 1.5, "gripper": "open", "gripper_open_m": 0.068}
+                ],
+            })
+            marker_xyz = _infer_marker_xyz_from_seed(cfg_two)
+            plan = _compute_rack_floor_plan(marker_xyz, cfg_two)
+            self.assertTrue(plan["all_selected_valid"])
+            self.assertTrue(plan["floors"][0]["lid_plan"]["valid"])
+            self.assertAlmostEqual(
+                plan["floors"][0]["lid_plan"]["grasp_pose"]["z"] - plan["floors"][0]["grasp_pose"]["z"],
+                0.002,
+                places=4,
+            )
+            self.assertAlmostEqual(plan["floors"][0]["lid_plan"]["lift_z_m"], 0.012, places=4)
+            self.assertNotIn("lid_plan", plan["floors"][1])
+
+            # 3. API: compute_offsets_from_live_pose with target='floor_lid_z' & Teach export to 'rack_lid_post_retreat'
+            self.state.rack_picking = copy.deepcopy(cfg_two)
+            self.state.rack_marker_detected = True
+            self.state.rack_marker_xyz = list(marker_xyz)
+            with patch("scripts.web_grasp_gui._get_live_arm_pose", return_value={
+                "joints": [0.0] * 6, "joints_deg": [0.0] * 6,
+                "cartesian": {"x": 0.25, "y": 0.14, "z": round(marker_xyz[2] - 0.015, 4), "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            }):
+                res_lz = self.fetch(
+                    "/api/rack",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"action": "compute_offsets_from_live_pose", "target": "floor_lid_z", "floor_index": 0, "save_to_disk": False}),
+                )
+            self.assertEqual(res_lz.code, 200)
+            self.assertAlmostEqual(json.loads(res_lz.body)["rack_picking"]["floors"][0]["lid_dz_m"], -0.015, places=4)
+
+            self.state.staged_waypoints.clear()
+            self.fetch(
+                "/api/teach/stage",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "stage_add", "mode": "joints", "duration": 1.1, "gripper": "open", "gripper_open_m": 0.086}),
+            )
+            res_commit = self.fetch(
+                "/api/teach/commit",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "commit", "target": "rack_lid_post_retreat"}),
+            )
+            self.assertEqual(res_commit.code, 200)
+            self.assertEqual(len(self.state.rack_picking["lid_post_retreat_waypoints"]), 2)
+
+            # 4. Pre-flight rejects empty lid_post_retreat_waypoints when lid_enabled=True
+            self.state.rack_picking = copy.deepcopy(cfg_two)
+            self.state.rack_picking["lid_post_retreat_waypoints"] = []
+            self.state.robot_enabled = True
+            self.state.dry_run = False
+            q_live = np.zeros(6, dtype=np.float64)
+            mock_ctrl = SimpleNamespace(
+                _n=6, _dt=0.01, _running=True, _q_target=q_live.copy(), _traj=[], _moving=False,
+                _send_thread=None, _stop_send=threading.Event(),
+                move_to_traj=Mock(return_value=True),
+                rebotarm=SimpleNamespace(get_state=lambda: (q_live.copy(), np.zeros(6), np.zeros(6))),
+            )
+            mock_driver = Mock()
+            self.state.controller = mock_ctrl
+            self.state.grasp_driver = mock_driver
+            worker = RobotWorker(self.state)
+            worker._execute_rack_picking({"profile": "rack", "mode": "all", "scan_first": False})
+            self.assertTrue(any("Lid Post-Retreat Waypoints list is empty" in l["text"] for l in self.state.logs))
+
+            # 5. Execution in 'per_floor' runs F1 Lid (force 0.22Nm, open 88mm) -> F1 Dish (force 0.30Nm, open 68mm) -> F2 Dish (lid_enabled=False)
+            self.state.rack_picking = copy.deepcopy(cfg_two)
+            self.state.rack_computed_floors = None
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_rack_picking({"profile": "rack", "mode": "all", "scan_first": False})
+
+            # Forces passed to grasp(): F1 Lid (0.22), F1 Dish (0.30), F2 Dish (0.30)
+            close_forces = [c.kwargs.get("force") for c in mock_driver.grasp.call_args_list]
+            self.assertEqual(close_forces, [0.22, cfg_two["gripper"]["close_force_nm"], cfg_two["gripper"]["close_force_nm"]])
+            # Post-retreat open widths: F1 Lid -> 0.085, F1 Dish -> 0.068, F2 Dish -> 0.068
+            open_widths = [c.kwargs.get("distance_m") for c in mock_driver.open_gripper.call_args_list]
+            self.assertIn(0.085, open_widths)
+            self.assertIn(0.068, open_widths)
+
+            # 6. Execution in 'lids_first' runs F1 Lid -> F2 Lid (if enabled) -> F1 Dish -> F2 Dish
+            self.state.rack_picking["floors"][1]["lid_enabled"] = True
+            self.state.rack_picking["sequence_order"] = "lids_first"
+            self.state.rack_computed_floors = None
+            mock_driver.reset_mock()
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05), \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_rack_picking({"profile": "rack", "mode": "all", "scan_first": False})
+
+            close_forces_lf = [c.kwargs.get("force") for c in mock_driver.grasp.call_args_list]
+            df = cfg_two["gripper"]["close_force_nm"]
+            self.assertEqual(close_forces_lf, [0.22, 0.22, df, df])
+
+            # 7. Check Teach export button HTML presence
+            res_html = self.fetch("/")
+            self.assertIn("btn-export-teach-rack-lid", res_html.body.decode("utf-8"))
+        finally:
+            self.state.waypoints_cfg_path.write_text(orig_wps_text, encoding="utf-8")
+            self.state.rack_picking = orig_rack
+            self.state.controller = orig_ctrl
+            self.state.grasp_driver = orig_driver
+            self.state.dry_run = orig_dry
+            self.state.robot_enabled = orig_enabled
+            self.state.rack_marker_detected = orig_det
+            self.state.rack_marker_xyz = orig_xyz
+            self.state.rack_computed_floors = orig_floors
+            self.state.staged_waypoints = orig_staged
+            self.state.active_overlay_mode = "station"
+
+    def test_falcon_drop_slots_end_to_end(self) -> None:
+        """Verify Drop Slots subtab UI, Teach export (XYZ+RPY), 6-axis nudge IK, test slot, & batch queue."""
+        orig_wps_text = self.state.waypoints_cfg_path.read_text(encoding="utf-8")
+        orig_drop = copy.deepcopy(self.state.falcon_drop_rack)
+        orig_app = copy.deepcopy(self.state.approach_waypoints)
+        orig_ret = copy.deepcopy(self.state.retreat_waypoints)
+        orig_queue = copy.deepcopy(self.state.queue)
+        orig_ctrl = self.state.controller
+        orig_driver = self.state.grasp_driver
+        orig_dry = self.state.dry_run
+        orig_enabled = self.state.robot_enabled
+        orig_staged = copy.deepcopy(self.state.staged_waypoints)
+
+        try:
+            # 1. Verify HTML subtab order (Approach < Retreat < Drop Slots) & Teach export button
+            html = self.fetch("/").body.decode("utf-8")
+            idx_app = html.find('id="wp-subtab-btn-approach"')
+            idx_ret = html.find('id="wp-subtab-btn-retreat"')
+            idx_drop = html.find('id="wp-subtab-btn-drop-slots"')
+            self.assertTrue(0 < idx_app < idx_ret < idx_drop)
+            self.assertIn('id="wp-subpanel-drop-slots"', html)
+            self.assertIn('id="btn-export-teach-drop-slots"', html)
+            self.assertIn('id="station-drop-rack-pill"', html)
+
+            # 2. Teach & Record commit (Cartesian preserving exact RPY, plus Joints mode FK)
+            self.state.falcon_drop_rack = {"enabled": False, "hover_dz_m": 0.05, "slots": []}
+            self.state.staged_waypoints = [
+                {
+                    "mode": "cartesian",
+                    "x": 0.30,
+                    "y": 0.08,
+                    "z": 0.22,
+                    "roll": 0.02,
+                    "pitch": 0.05,
+                    "yaw": 0.45,
+                    "duration": 2.1,
+                    "gripper": "open",
+                    "gripper_open_m": 0.058,
+                    "joints_ref": [15.0, -45.0, -45.0, -10.0, 20.0, 0.0],
+                },
+                {
+                    "mode": "cartesian",
+                    "x": 0.30,
+                    "y": 0.14,
+                    "z": 0.22,
+                    "roll": -0.02,
+                    "pitch": 0.05,
+                    "yaw": 0.45,
+                    "duration": 2.0,
+                    "gripper": "open",
+                    "gripper_open_m": 0.055,
+                    "joints_ref": [25.0, -45.0, -45.0, -10.0, 25.0, 0.0],
+                },
+            ]
+            res_commit = self.fetch(
+                "/api/teach/commit",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "commit", "target": "falcon_drop_slots"}),
+            )
+            self.assertEqual(res_commit.code, 200)
+            res_wp = self.fetch("/api/waypoints")
+            wp_data = json.loads(res_wp.body)
+            slots = wp_data["falcon_drop_rack"]["slots"]
+            self.assertEqual(len(slots), 2)
+            self.assertAlmostEqual(slots[0]["roll"], 0.02, places=4)
+            self.assertAlmostEqual(slots[0]["pitch"], 0.05, places=4)
+            self.assertAlmostEqual(slots[0]["yaw"], 0.45, places=4)
+            self.assertEqual(slots[0]["open_mm"], 58)
+            self.assertEqual(len(slots[0]["joints_drop"]), 6)
+            self.assertEqual(len(slots[0]["joints_pre"]), 6)
+
+            # 3. 6-axis Nudge Slot (X & Pitch) updates pose & validates IK; rejects z < 0.01m
+            res_nx = self.fetch(
+                "/api/waypoints",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "nudge_drop_slot", "index": 0, "axis": "x", "delta": 0.005}),
+            )
+            self.assertEqual(res_nx.code, 200)
+            nx_data = json.loads(res_nx.body)
+            self.assertAlmostEqual(nx_data["slot"]["x"], 0.305, places=4)
+
+            res_np = self.fetch(
+                "/api/waypoints",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "nudge_drop_slot", "index": 0, "axis": "pitch", "delta": 0.02}),
+            )
+            self.assertEqual(res_np.code, 200)
+            self.assertAlmostEqual(json.loads(res_np.body)["slot"]["pitch"], 0.07, places=4)
+
+            res_bad = self.fetch(
+                "/api/waypoints",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "nudge_drop_slot", "index": 0, "axis": "z", "delta": -0.25}),
+            )
+            self.assertEqual(res_bad.code, 400)
+            self.assertFalse(json.loads(res_bad.body)["success"])
+
+            # Verify YAML persistence across reload_waypoints_from_disk
+            self.state.falcon_drop_rack["enabled"] = True
+            self.state.save_waypoints_to_disk()
+            self.state.reload_waypoints_from_disk()
+            self.assertTrue(self.state.falcon_drop_rack["enabled"])
+            self.assertAlmostEqual(self.state.falcon_drop_rack["slots"][0]["x"], 0.305, places=4)
+
+            # 4. ActionApiHandler test_drop_slot guards & execution without opening gripper
+            self.state.robot_enabled = True
+            self.state.dry_run = False
+            q_live = np.zeros(6, dtype=np.float64)
+            mock_ctrl = SimpleNamespace(
+                _n=6, _dt=0.01, _running=True, _q_target=q_live.copy(), _traj=[], _moving=False,
+                _send_thread=None, _stop_send=threading.Event(),
+                move_to_traj=Mock(return_value=True),
+                rebotarm=SimpleNamespace(get_state=lambda: (q_live.copy(), np.zeros(6), np.zeros(6))),
+            )
+            mock_driver = Mock()
+            mock_driver.grasp.return_value = False  # Intentionally test zero-skip on stall=False!
+            self.state.controller = mock_ctrl
+            self.state.grasp_driver = mock_driver
+
+            worker = RobotWorker(self.state)
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05) as mj_mock, \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None):
+                worker._execute_test_drop_slot({"index": 0, "step": "pre_drop"})
+                self.assertEqual(mj_mock.call_count, 1)
+                worker._execute_test_drop_slot({"index": 0, "step": "descend"})
+                worker._execute_test_drop_slot({"index": 0, "step": "retract"})
+                self.assertEqual(mock_ctrl.move_to_traj.call_count, 2)
+                mock_driver.open_gripper.assert_not_called()
+                mock_driver.grasp.assert_not_called()
+
+            # Check busy guard (HTTP 409)
+            self.state.status = "executing"
+            res_busy = self.fetch(
+                "/api/action",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "test_drop_slot", "index": 0, "step": "pre_drop"}),
+            )
+            self.assertEqual(res_busy.code, 409)
+            self.state.status = "live"
+
+            # 5. End-to-end batch queue execution:
+            #    3 tubes queued, 2 slots configured -> places Tube 1 in Slot 1, Tube 2 in Slot 2 (even on stall=False!),
+            #    then blocks BEFORE picking Tube 3 leaving Tube 3 in state.queue!
+            self.state.approach_waypoints = []
+            self.state.retreat_waypoints = [{"dx": 0.0, "dy": 0.0, "dz": 0.12, "duration": 1.0}]
+            self.state.queue = [
+                {"queue_uid": 101, "tube_id": 1, "label": "Tube #1", "p_base": [0.35, 0.05, 0.18]},
+                {"queue_uid": 102, "tube_id": 2, "label": "Tube #2", "p_base": [0.35, 0.00, 0.18]},
+                {"queue_uid": 103, "tube_id": 3, "label": "Tube #3", "p_base": [0.35, -0.05, 0.18]},
+            ]
+            mock_ctrl.move_to_traj.reset_mock()
+            mock_driver.open_gripper.reset_mock()
+            with patch("scripts.web_grasp_gui._move_joints_min_jerk", return_value=0.05) as mj_run, \
+                 patch("scripts.web_grasp_gui._wait_motion", return_value=None), \
+                 patch("scripts.web_grasp_gui._move_ready", return_value=None) as ready_mock:
+                worker._execute_queue()
+
+            # Both slots occupied, only 2 tubes picked, Tube #3 preserved in queue!
+            self.assertTrue(self.state.falcon_drop_rack["slots"][0]["occupied"])
+            self.assertTrue(self.state.falcon_drop_rack["slots"][1]["occupied"])
+            self.assertEqual(len(self.state.queue), 1)
+            self.assertEqual(self.state.queue[0]["tube_id"], 3)
+            # 2 Pre-Drop joint moves (1 per placed tube) + Ready called with open_at_ready=False
+            self.assertEqual(mj_run.call_count, 2)
+            self.assertEqual(len(ready_mock.call_args_list), 2)
+            for c in ready_mock.call_args_list:
+                self.assertFalse(c.kwargs.get("open_at_ready"))
+            open_distances = [round(c.kwargs.get("distance_m", 0.0) * 1000) for c in mock_driver.open_gripper.call_args_list]
+            self.assertEqual(open_distances, [58, 55])
+
+            # 6. toggle_drop_slot_occupied & reset_drop_slots APIs
+            res_tog = self.fetch(
+                "/api/waypoints",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "toggle_drop_slot_occupied", "index": 0}),
+            )
+            self.assertEqual(res_tog.code, 200)
+            self.assertFalse(json.loads(res_tog.body)["slot"]["occupied"])
+
+            res_rst = self.fetch(
+                "/api/waypoints",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"action": "reset_drop_slots"}),
+            )
+            self.assertEqual(res_rst.code, 200)
+            self.assertTrue(all(not s["occupied"] for s in json.loads(res_rst.body)["falcon_drop_rack"]["slots"]))
+        finally:
+            self.state.waypoints_cfg_path.write_text(orig_wps_text, encoding="utf-8")
+            self.state.falcon_drop_rack = orig_drop
+            self.state.approach_waypoints = orig_app
+            self.state.retreat_waypoints = orig_ret
+            self.state.queue = orig_queue
+            self.state.controller = orig_ctrl
+            self.state.grasp_driver = orig_driver
+            self.state.dry_run = orig_dry
+            self.state.robot_enabled = orig_enabled
+            self.state.staged_waypoints = orig_staged
 
 
 if __name__ == "__main__":

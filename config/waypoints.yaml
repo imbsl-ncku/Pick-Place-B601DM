@@ -4,7 +4,7 @@ waypoints:
   - dx: 0
     dy: 0
     dz: 0.15
-    duration: 2
+    duration: 3
     roll: 0
     pitch: 0
     yaw: 0
@@ -15,6 +15,13 @@ waypoints:
     pitch: 0
     yaw: 1.2
     duration: 3
+  - x: 0.2371
+    y: 0.161
+    z: 0.2684
+    roll: 0.1747
+    pitch: -0.0309
+    yaw: -0.0268
+    duration: 2
   fixed_sequence:
   - duration: 4
     gripper: open
@@ -62,17 +69,26 @@ motion_parameters:
     duration: 5.0
   grasp:
     move_duration: 2.0
-    ready_open_m: 0.055
+    ready_open_m: 0.035
     close_offset_m: 0.01
-    fixed_close_m: 0.03
+    fixed_close_m: 0.07
 rack_picking:
+  two_stage_mode: true
+  sequence_order: per_floor
+  lid_overrides:
+    dx_pre_m: null
+    dy_m: null
+    slide_x_m: null
+    lift_z_m: null
+    open_m: null
+    close_force_nm: null
   marker:
     dict_id: 20
     marker_id: 0
     size_m: 0.02
     avg_frames: 8
   scan_ready_pose:
-    x: 0.2752
+    x: 0.2552
     y: 0.144
     z: 0.3208
     roll: 0.1116
@@ -80,22 +96,22 @@ rack_picking:
     yaw: 0.0055
     duration: 4.0
   approach_rpy:
-    roll: 0.0
+    roll: 0.03
     pitch: -0.02
     yaw: 0.0
   offsets:
-    dx_pre_m: -0.145
-    dy_m: -0.008
-    slide_x_m: 0.07
+    dx_pre_m: -0.18
+    dy_m: -0.005
+    slide_x_m: 0.08
     lift_z_m: 0.02
   gripper:
-    open_m: 0.075
-    close_force_nm: 0.3
+    open_m: 0.072
+    close_force_nm: 0.2
   durations:
     move_to_pregrasp_s: 3.0
-    slide_in_s: 1.0
-    lift_z_s: 0.8
-    slide_out_s: 1.0
+    slide_in_s: 1.5
+    lift_z_s: 1.0
+    slide_out_s: 1.5
   seed_joints:
   - 0.97389
   - -0.8203
@@ -105,23 +121,39 @@ rack_picking:
   - 0.06807
   floors:
   - name: Floor 1
-    dz_m: -0.009
-    enabled: true
+    dz_m: 0.0
+    enabled: false
+    lid_dz_m: 0.01
+    lid_enabled: false
   - name: Floor 2
-    dz_m: -0.047
+    dz_m: -0.042
     enabled: true
+    lid_dz_m: -0.032
+    lid_enabled: true
   - name: Floor 3
-    dz_m: -0.092
-    enabled: true
-  - name: Floor 1.2
-    dz_m: -0.01
-    enabled: true
-  - name: Floor 2.2
-    dz_m: -0.049
-    enabled: true
-  - name: Floor 3.2
-    dz_m: -0.093
-    enabled: true
+    dz_m: -0.087
+    enabled: false
+    lid_dz_m: -0.09
+    lid_enabled: false
+  - name: Floor 4
+    dz_m: -0.134
+    enabled: false
+    lid_dz_m: -0.134
+    lid_enabled: false
+  lid_post_retreat_waypoints:
+  - duration: 2
+    motion_mode: joint
+    settle_s: 0.0
+    gripper: open
+    gripper_force: null
+    gripper_open_m: 0.061
+    joints:
+    - 1.4921
+    - -1.4815
+    - -0.3016
+    - -1.3006
+    - 1.4746
+    - 0.0631
   post_retreat_waypoints:
   - duration: 2
     motion_mode: joint
@@ -143,25 +175,25 @@ rack_picking:
     gripper_force: null
     gripper_open_m: null
     joints:
-    - -0.8352
-    - -1.53298
-    - -0.65884
-    - -0.94685
-    - -0.8585
-    - -0.0975
+    - -0.82498
+    - -1.54318
+    - -0.66894
+    - -0.94611
+    - -0.84832
+    - -0.09862
   - duration: 3
     motion_mode: cartesian
-    settle_s: 0.4
+    settle_s: 0.55
     gripper: open
     gripper_force: null
-    gripper_open_m: 0.068
+    gripper_open_m: 0.066
     joints:
-    - -0.83601
-    - -1.61617
-    - -0.60912
-    - -1.08036
-    - -0.8587
-    - -0.09774
+    - -0.82554
+    - -1.63188
+    - -0.6161
+    - -1.08909
+    - -0.84823
+    - -0.09948
   - duration: 1.5
     motion_mode: cartesian
     settle_s: 0.0
@@ -169,12 +201,12 @@ rack_picking:
     gripper_force: null
     gripper_open_m: null
     joints:
-    - -0.8352
-    - -1.53298
-    - -0.65884
-    - -0.94685
-    - -0.8585
-    - -0.0975
+    - -0.82498
+    - -1.54318
+    - -0.66894
+    - -0.94611
+    - -0.84832
+    - -0.09862
   - duration: 2
     motion_mode: joint
     settle_s: 0.0
@@ -202,6 +234,15 @@ rack_picking:
     - 0.4702
     - -0.0196
 well_plate_picking:
+  two_stage_mode: false
+  sequence_order: per_floor
+  lid_overrides:
+    dx_pre_m: null
+    dy_m: null
+    slide_x_m: null
+    lift_z_m: null
+    open_m: null
+    close_force_nm: null
   marker:
     dict_id: 20
     marker_id: 2
@@ -243,6 +284,7 @@ well_plate_picking:
   - name: Floor 1
     dz_m: -0.053
     enabled: true
+  lid_post_retreat_waypoints: []
   post_retreat_waypoints:
   - duration: 3
     motion_mode: joint
@@ -257,3 +299,85 @@ well_plate_picking:
     - -0.33685
     - 1.33343
     - 0.2234
+falcon_drop_rack:
+  enabled: true
+  hover_dz_m: 0.06
+  slots:
+  - name: Slot 1
+    x: 0.39
+    y: 0.1566
+    z: 0.2264
+    roll: 0.1047
+    pitch: -0.1187
+    yaw: -0.0209
+    duration: 2.0
+    descend_duration: 1.5
+    open_mm: 35
+    enabled: true
+    occupied: true
+    joints_drop:
+    - 0.65686
+    - -1.6764
+    - -0.47037
+    - -1.35794
+    - 0.67211
+    - 0.00977
+    joints_pre:
+    - 0.65686
+    - -1.43389
+    - -0.58502
+    - -1.00078
+    - 0.67211
+    - 0.00977
+  - name: Slot 2
+    x: 0.39
+    y: 0.0967
+    z: 0.2064
+    roll: 0.0628
+    pitch: -0.0785
+    yaw: 0.007
+    duration: 2.0
+    descend_duration: 1.5
+    open_mm: 35
+    enabled: true
+    occupied: true
+    joints_drop:
+    - 0.43135
+    - -1.59929
+    - -0.32434
+    - -1.36104
+    - 0.42296
+    - 0.02749
+    joints_pre:
+    - 0.43135
+    - -1.29994
+    - -0.44896
+    - -0.93707
+    - 0.42296
+    - 0.02749
+  - name: Slot 3
+    x: 0.32
+    y: 0.1566
+    z: 0.2264
+    roll: 0.1047
+    pitch: -0.1187
+    yaw: -0.0209
+    duration: 2.0
+    descend_duration: 1.5
+    open_mm: 30
+    enabled: true
+    occupied: true
+    joints_drop:
+    - 0.86032
+    - -1.50455
+    - -0.27259
+    - -1.41725
+    - 0.87273
+    - -0.03782
+    joints_pre:
+    - 0.86032
+    - -1.20065
+    - -0.41422
+    - -0.97171
+    - 0.87273
+    - -0.03782

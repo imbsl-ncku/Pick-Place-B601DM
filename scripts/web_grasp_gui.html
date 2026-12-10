@@ -253,6 +253,12 @@
     .settings-subpanel.active {
       display: block;
     }
+    .wp-subpanel {
+      display: none;
+    }
+    .wp-subpanel.active {
+      display: block;
+    }
 
     /* Cards */
     .card {
@@ -1485,6 +1491,18 @@
               <span class="empty-queue-msg">No tubes queued. Click buttons above to add.</span>
             </div>
 
+            <!-- Falcon Drop Rack Quick Status Strip -->
+            <div id="station-drop-rack-bar" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px; margin-bottom:12px; background:var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius:var(--radius-sm);">
+              <div style="display:flex; align-items:center; gap:8px; cursor:pointer;" onclick="switchWaypointsSubtab('drop-slots'); switchTab('waypoints');" title="Open Waypoints Editor -> Falcon Drop Slots">
+                <span style="font-size:0.72rem; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.04em;">Drop Rack:</span>
+                <span id="station-drop-rack-pill" class="status-badge" style="background:rgba(148,163,184,0.12); color:#94a3b8; border:1px solid var(--card-border);">OFF</span>
+              </div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <button id="btn-station-reset-drop" type="button" class="btn-sm" style="display:none; padding:2px 8px; font-size:0.72rem; background:rgba(16,185,129,0.12); color:#34d399; border:1px solid rgba(16,185,129,0.35);" onclick="resetAllDropSlotsEmpty()">Reset Slots Empty</button>
+                <button type="button" class="btn-sm" style="padding:2px 8px; font-size:0.72rem; background:var(--card-bg-elevated); color:var(--text); border:1px solid var(--card-border);" onclick="switchWaypointsSubtab('drop-slots'); switchTab('waypoints');">Configure Slots</button>
+              </div>
+            </div>
+
             <!-- Hardware Motor Driver Feedback Indicator Card -->
             <div class="card" style="padding: 12px 16px; margin-bottom: 14px; background: var(--surface-inset); border: 1px solid var(--card-border-subtle); border-left: 3px solid #475569;" id="card-led-border">
               <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -1819,14 +1837,28 @@
             Waypoints shown below are the exact active via-points executed by the robot. Changes are saved and persist automatically.
           </div>
         </div>
-        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 16px;">
-          Configure intermediate waypoints before grasping (Approach) and after grasping (Retreat). Position values can be Relative to Grasp Point or Absolute in Base Frame.
+        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 12px;">
+          Configure intermediate Approach/Retreat waypoints and Sequential Falcon Drop Slots for Visual Grasping. Changes persist to <code>config/waypoints.yaml</code>.
         </p>
 
-        <!-- TWO COLUMN GRID: LEFT = APPROACH, RIGHT = RETREAT -->
-        <div class="wp-editor-grid">
-          
-          <!-- Column 1: Approach Waypoints -->
+        <!-- Subtab Navigation Header (1: Approach, 2: Retreat, 3: Falcon Drop Slots) -->
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px;">
+          <div class="settings-subtabs-bar">
+            <button id="wp-subtab-btn-approach" type="button" class="subtab-btn active" onclick="switchWaypointsSubtab('approach')">
+              Approach Waypoints (<span id="wp-tab-cnt-app">0</span>)
+            </button>
+            <button id="wp-subtab-btn-retreat" type="button" class="subtab-btn" onclick="switchWaypointsSubtab('retreat')">
+              Retreat Waypoints (<span id="wp-tab-cnt-ret">0</span>)
+            </button>
+            <button id="wp-subtab-btn-drop-slots" type="button" class="subtab-btn" onclick="switchWaypointsSubtab('drop-slots')">
+              Falcon Drop Slots (<span id="wp-tab-cnt-drop">0</span>)
+            </button>
+          </div>
+          <span style="font-size: 0.76rem; color: var(--text-faint); font-family: var(--font-mono);">Approach &rarr; Grasp &rarr; Retreat &rarr; Drop Slot</span>
+        </div>
+
+        <!-- SUBPANEL 1: APPROACH WAYPOINTS -->
+        <div id="wp-subpanel-approach" class="wp-subpanel active">
           <div class="card" style="margin-bottom: 0;">
             <div class="card-title" style="color: var(--cyan);">
               <span>APPROACH WAYPOINTS (READY POSE -> TARGET)</span>
@@ -1910,8 +1942,10 @@
               </button>
             </div>
           </div>
+        </div>
 
-          <!-- Column 2: Retreat Waypoints -->
+        <!-- SUBPANEL 2: RETREAT WAYPOINTS -->
+        <div id="wp-subpanel-retreat" class="wp-subpanel">
           <div class="card" style="margin-bottom: 0;">
             <div class="card-title" style="color: var(--success);">
               <span>RETREAT WAYPOINTS (GRASPED -> READY POSE)</span>
@@ -1995,8 +2029,59 @@
               </button>
             </div>
           </div>
-
         </div>
+
+        <!-- SUBPANEL 3: FALCON DROP SLOTS (SEQUENTIAL VERTICAL PLACEMENT) -->
+        <div id="wp-subpanel-drop-slots" class="wp-subpanel">
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-title" style="color: #34d399; flex-wrap: wrap; gap: 10px;">
+              <span>FALCON DROP SLOTS (FIXED VERTICAL RACK PLACEMENT)</span>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span id="drop-rack-status-pill" class="status-badge" style="background:rgba(16,185,129,0.12); color:#34d399; border:1px solid rgba(16,185,129,0.35);">0 Empty / 0 Total</span>
+                <button id="btn-reset-drop-slots" type="button" class="btn-sm" style="background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.35);" onclick="resetAllDropSlotsEmpty()">Reset All Empty</button>
+              </div>
+            </div>
+
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; background:var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius:var(--radius-sm); padding:10px 14px; margin-bottom:14px;">
+              <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.84rem; font-weight:600; color:var(--text);">
+                <input type="checkbox" id="drop-rack-enabled" style="width:auto; cursor:pointer;" onchange="saveFalconDropRack(true)">
+                <span>Enable Drop Slots after Retreat Waypoints</span>
+              </label>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <label for="drop-rack-hover-mm" style="font-size:0.78rem; color:var(--text-muted); font-weight:600;">Hover Clear +Z (mm):</label>
+                <input type="number" id="drop-rack-hover-mm" step="5" min="0" max="200" value="60" class="form-input" style="width:76px; padding:4px 8px; font-size:0.82rem;" onchange="saveFalconDropRack(true, true)">
+                <span style="font-size:0.72rem; color:var(--text-faint);">Pre-Drop (+Z) &rarr; Descend (-Z) &rarr; Open &rarr; Retract (+Z)</span>
+              </div>
+            </div>
+
+            <div id="drop-slots-list" class="wps-table-container"></div>
+
+            <!-- Manual Add Drop Slot Form -->
+            <div class="wp-form-box" style="margin-top: 12px;">
+              <div class="wp-form-title" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <span>+ Add Falcon Drop Slot (Exact Base Frame XYZ &amp; RPY)</span>
+                <button id="btn-capture-drop-slot-pose" type="button" class="btn-sm" style="background:rgba(56,189,248,0.14); border:1px solid rgba(56,189,248,0.35); color:#38bdf8; font-size:0.75rem; padding:3px 9px;" onclick="captureLiveArmPoseToDropSlotForm()">Capture Live Arm Pose</button>
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px;">
+                <div class="form-group"><label>X (m)</label><input type="number" step="0.002" id="drop-add-x" value="0.3500"></div>
+                <div class="form-group"><label>Y (m)</label><input type="number" step="0.002" id="drop-add-y" value="0.2500"></div>
+                <div class="form-group"><label>Z (m)</label><input type="number" step="0.002" min="0.01" id="drop-add-z" value="0.2200"></div>
+                <div class="form-group"><label>Roll (deg)</label><input type="number" step="0.5" id="drop-add-roll-deg" value="0.0"></div>
+                <div class="form-group"><label>Pitch (deg)</label><input type="number" step="0.5" id="drop-add-pitch-deg" value="0.0"></div>
+                <div class="form-group"><label>Yaw (deg)</label><input type="number" step="1.0" id="drop-add-yaw-deg" value="0.0"></div>
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;">
+                <div class="form-group"><label>Pre-Drop Dur (s)</label><input type="number" step="0.1" min="0.2" id="drop-add-dur" value="2.0"></div>
+                <div class="form-group"><label>Descend/Retract Dur (s)</label><input type="number" step="0.1" min="0.2" id="drop-add-desc-dur" value="1.5"></div>
+                <div class="form-group"><label>Open Width (mm)</label><input type="number" step="1" min="0" max="96" id="drop-add-open-mm" value="55"></div>
+              </div>
+              <button type="button" id="btn-add-drop-slot" class="btn-main" style="background:rgba(16,185,129,0.16); color:#34d399; border-color:rgba(16,185,129,0.4); width:100%; padding:10px; font-weight:600;" onclick="addDropSlotManual()">
+                + Append Falcon Drop Slot (IK-Validated)
+              </button>
+            </div>
+          </div>
+        </div>
+
       </div>
     </div>
 
@@ -2230,13 +2315,19 @@
               <button class="btn-main" style="font-size: 0.82rem; padding: 8px;" onclick="commitTeachWaypoints('retreat')">
                 Add to Retreat Waypoints
               </button>
+              <button id="btn-export-teach-drop-slots" class="btn-main" style="grid-column: 1 / -1; font-size: 0.84rem; padding: 9px; background: rgba(16, 185, 129, 0.14); color: #34d399; border-color: rgba(16, 185, 129, 0.35); font-weight: 600;" onclick="commitTeachWaypoints('falcon_drop_slots')">
+                Add to Falcon Drop Slots (XYZ + RPY)
+              </button>
             </div>
             <div style="margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px;">
               <button id="btn-export-teach-fixed" class="btn-main" style="width: 100%; font-size: 0.84rem; padding: 9px; background: rgba(56, 189, 248, 0.14); color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); font-weight: 600;" onclick="commitTeachWaypoints('fixed_sequence')">
                 Add to Fixed Motion (Joint Angles)
               </button>
+              <button id="btn-export-teach-rack-lid" class="btn-main" style="width: 100%; font-size: 0.84rem; padding: 9px; background: rgba(245, 158, 11, 0.14); color: #fbbf24; border-color: rgba(245, 158, 11, 0.35); font-weight: 600;" onclick="commitTeachWaypoints('rack_lid_post_retreat')">
+                Add to Petri Lid Post-Retreat Waypoints
+              </button>
               <button id="btn-export-teach-rack" class="btn-main" style="width: 100%; font-size: 0.84rem; padding: 9px; background: rgba(16, 185, 129, 0.14); color: #34d399; border-color: rgba(16, 185, 129, 0.35); font-weight: 600;" onclick="commitTeachWaypoints('rack_post_retreat')">
-                Add to Rack Post-Retreat Waypoints
+                Add to Petri Dish Dock Post-Retreat Waypoints
               </button>
               <button id="btn-export-teach-well-plate" class="btn-main" style="width: 100%; font-size: 0.84rem; padding: 9px; background: rgba(56, 189, 248, 0.14); color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); font-weight: 600;" onclick="commitTeachWaypoints('well_plate_post_retreat')">
                 Add to Well Plate Post-Retreat Waypoints
@@ -2356,15 +2447,85 @@
                 <button type="button" class="btn-sm btn-primary" onclick="saveRackConfig(true)">Save Rack Config</button>
               </div>
             </div>
-            <div id="rack-floors-list" style="display:flex; flex-direction:column; gap:8px; max-height:320px; overflow-y:auto; padding-right:4px;"></div>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; padding:7px 10px; background:var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius:var(--radius-sm);">
+              <label style="display:flex; align-items:center; gap:6px; font-size:0.78rem; font-weight:600; color:#fbbf24; cursor:pointer;">
+                <input type="checkbox" id="rack-two-stage-mode" onchange="onRackTwoStageToggle()">
+                Two-Stage Mode (Lid + Dish per Floor)
+              </label>
+              <div id="rack-seq-order-box" style="display:none; align-items:center; gap:6px;">
+                <label class="wp-inline-label" style="margin:0;">Order</label>
+                <select id="rack-sequence-order" class="form-input" style="width:auto; padding:4px 8px; font-size:0.76rem;" onchange="onRackGeometryChange()">
+                  <option value="per_floor">Per Floor (Lid &rarr; Dish)</option>
+                  <option value="lids_first">All Lids First &rarr; All Dishes</option>
+                </select>
+              </div>
+            </div>
+            <details id="rack-lid-overrides-box" style="display:none; margin-bottom:8px; padding:7px 10px; background:var(--surface-inset); border:1px solid rgba(245,158,11,0.25); border-radius:var(--radius-sm);">
+              <summary style="cursor:pointer; font-size:0.75rem; font-weight:600; color:#fbbf24;">Optional Lid Pick Overrides (blank = inherit Dish settings)</summary>
+              <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:6px; margin-top:8px;">
+                <div><label class="wp-inline-label">Lid dX Pre (m)</label><input type="number" step="0.002" id="rack-lid-ov-dx-pre" placeholder="Inherit" class="form-input" onchange="onRackGeometryChange()"></div>
+                <div><label class="wp-inline-label">Lid dY (m)</label><input type="number" step="0.002" id="rack-lid-ov-dy" placeholder="Inherit" class="form-input" onchange="onRackGeometryChange()"></div>
+                <div><label class="wp-inline-label">Lid Slide +X (m)</label><input type="number" step="0.002" id="rack-lid-ov-slide-x" placeholder="Inherit" class="form-input" onchange="onRackGeometryChange()"></div>
+                <div><label class="wp-inline-label">Lid Lift +Z (m)</label><input type="number" step="0.002" min="0" max="0.08" id="rack-lid-ov-lift-z" placeholder="Inherit" class="form-input" onchange="onRackGeometryChange()"></div>
+                <div><label class="wp-inline-label">Lid Open (mm)</label><input type="number" step="1" min="0" max="96" id="rack-lid-ov-open-mm" placeholder="Inherit" class="form-input" onchange="onRackGeometryChange()"></div>
+                <div><label class="wp-inline-label">Lid Close Force (Nm)</label><input type="number" step="0.05" min="0.05" max="2.0" id="rack-lid-ov-close-force" placeholder="Inherit" class="form-input" onchange="onRackGeometryChange()"></div>
+              </div>
+            </details>
+            <div id="rack-floors-list" style="display:flex; flex-direction:column; gap:8px; max-height:360px; overflow-y:auto; padding-right:4px;"></div>
+          </div>
+
+          <div id="rack-lid-post-retreat-card" class="card" style="margin-bottom: 0; display:none; border-color: rgba(245, 158, 11, 0.28);">
+            <div class="card-title" style="color: #fbbf24;">
+              <span>LID POST-RETREAT WAYPOINTS (LID REMOVAL QUEUE)</span>
+              <span id="rack-lid-post-retreat-count" style="font-size:0.78rem; color:var(--text-muted); font-family:var(--font-mono);">0 waypoints</span>
+            </div>
+            <div id="rack-lid-post-retreat-list" class="wps-table-container" style="max-height:420px;"></div>
+            <div class="wp-form-box" style="margin-top:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <span class="wp-form-title" style="margin:0;">+ Add Lid Post-Retreat Waypoint</span>
+                <button type="button" class="btn-sm" style="background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.35); font-weight:600;" onclick="captureLiveArmPoseToRackPostRetreat('rack', 'lid_post_retreat_waypoints')">Capture Arm Pose (Joints)</button>
+              </div>
+              <div style="display:grid; grid-template-columns: repeat(6, 1fr); gap:6px;">
+                <div><label class="wp-inline-label">J1 (deg)</label><input type="number" id="rack-lpr-j1" step="0.5" value="0.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J2 (deg)</label><input type="number" id="rack-lpr-j2" step="0.5" value="-30.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J3 (deg)</label><input type="number" id="rack-lpr-j3" step="0.5" value="-40.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J4 (deg)</label><input type="number" id="rack-lpr-j4" step="0.5" value="0.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J5 (deg)</label><input type="number" id="rack-lpr-j5" step="0.5" value="30.0" class="form-input"></div>
+                <div><label class="wp-inline-label">J6 (deg)</label><input type="number" id="rack-lpr-j6" step="0.5" value="0.0" class="form-input"></div>
+              </div>
+              <div style="display:grid; grid-template-columns: repeat(5, 1fr); gap:8px; margin-top:8px; align-items:end;">
+                <div>
+                  <label class="wp-inline-label">Motion</label>
+                  <select id="rack-lpr-motion" class="form-input">
+                    <option value="joint">Joint Space</option>
+                    <option value="cartesian">Cartesian (Straight)</option>
+                  </select>
+                </div>
+                <div><label class="wp-inline-label">Duration (s)</label><input type="number" id="rack-lpr-dur" step="0.1" min="0.2" value="2.0" class="form-input"></div>
+                <div><label class="wp-inline-label">Settle (s)</label><input type="number" id="rack-lpr-settle" step="0.1" min="0" max="5" value="0.0" class="form-input"></div>
+                <div>
+                  <label class="wp-inline-label">Gripper</label>
+                  <select id="rack-lpr-grip" class="form-input" onchange="toggleRackPrGripFields('rack', 'lid_post_retreat_waypoints')">
+                    <option value="">None</option>
+                    <option value="open">Open (Custom Width)</option>
+                    <option value="close">Close (Force)</option>
+                  </select>
+                </div>
+                <div id="rack-lpr-force-box" style="display:none;"><label class="wp-inline-label">Force (Nm)</label><input type="number" id="rack-lpr-force" step="0.05" min="0.05" max="2.0" value="0.4" class="form-input"></div>
+                <div id="rack-lpr-open-box" style="display:none;"><label class="wp-inline-label">Open (mm)</label><input type="number" id="rack-lpr-open-mm" step="1" min="0" max="96" value="80" class="form-input"></div>
+              </div>
+              <div style="margin-top:10px; display:flex; justify-content:flex-end;">
+                <button type="button" class="btn-sm btn-primary" onclick="addRackPostRetreatWp('rack', 'lid_post_retreat_waypoints')">+ Append Lid Waypoint</button>
+              </div>
+            </div>
           </div>
 
           <div class="card" style="margin-bottom: 0;">
             <div class="card-title" style="color: #a78bfa;">
-              <span>POST-RETREAT WAYPOINTS (JOINT SPACE TRANSFER / PLACE)</span>
+              <span id="rack-post-retreat-title">DISH DOCK POST-RETREAT WAYPOINTS (TRANSFER / PLACE)</span>
               <span id="rack-post-retreat-count" style="font-size:0.78rem; color:var(--text-muted); font-family:var(--font-mono);">0 waypoints</span>
             </div>
-            <div id="rack-post-retreat-list" class="wps-table-container" style="max-height:240px;"></div>
+            <div id="rack-post-retreat-list" class="wps-table-container" style="max-height:460px;"></div>
             <div class="wp-form-box" style="margin-top:10px;">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                 <span class="wp-form-title" style="margin:0;">+ Add Post-Retreat Joint Waypoint</span>
@@ -2537,7 +2698,7 @@
               <span>POST-RETREAT WAYPOINTS (JOINT SPACE TRANSFER / PLACE)</span>
               <span id="wp-rack-post-retreat-count" style="font-size:0.78rem; color:var(--text-muted); font-family:var(--font-mono);">0 waypoints</span>
             </div>
-            <div id="wp-rack-post-retreat-list" class="wps-table-container" style="max-height:240px;"></div>
+            <div id="wp-rack-post-retreat-list" class="wps-table-container" style="max-height:460px;"></div>
             <div class="wp-form-box" style="margin-top:10px;">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                 <span class="wp-form-title" style="margin:0;">+ Add Post-Retreat Joint Waypoint</span>
@@ -3208,13 +3369,28 @@
 
     let currentTab = 'station';
     let currentSettingsSubtab = 'config';
+    let currentWaypointsSubtab = 'approach';
+
+    function switchWaypointsSubtab(subtabId) {
+      if (!['approach', 'retreat', 'drop-slots'].includes(subtabId)) return;
+      currentWaypointsSubtab = subtabId;
+      try { sessionStorage.setItem('active_waypoints_subtab', subtabId); } catch(e) {}
+
+      document.querySelectorAll('#tab-waypoints .subtab-btn').forEach(b => b.classList.remove('active'));
+      const activeBtn = document.getElementById(`wp-subtab-btn-${subtabId}`);
+      if (activeBtn) activeBtn.classList.add('active');
+
+      document.querySelectorAll('#tab-waypoints .wp-subpanel').forEach(p => p.classList.remove('active'));
+      const activePanel = document.getElementById(`wp-subpanel-${subtabId}`);
+      if (activePanel) activePanel.classList.add('active');
+    }
 
     function switchSettingsSubtab(subtabId) {
       if (!['config', 'camera-calib', 'handeye-calib'].includes(subtabId)) return;
       currentSettingsSubtab = subtabId;
       try { sessionStorage.setItem('active_settings_subtab', subtabId); } catch(e) {}
 
-      document.querySelectorAll('.subtab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('#tab-settings .subtab-btn').forEach(b => b.classList.remove('active'));
       const activeBtn = document.getElementById(`subtab-btn-${subtabId}`);
       if (activeBtn) activeBtn.classList.add('active');
 
@@ -3281,6 +3457,7 @@
       } else if (tabId === 'well-plate') {
         loadRackPicking('well_plate');
       } else if (tabId === 'waypoints') {
+        switchWaypointsSubtab(currentWaypointsSubtab);
         loadWaypoints();
       } else if (tabId === 'config') {
         loadConfiguration();
@@ -3737,10 +3914,13 @@
           errBanner.style.display = 'none';
         }
 
-        // Update Waypoints Badge
+        // Update Waypoints Badge & Drop Rack Quick Strip
         const appCnt = data.approach_count !== undefined ? data.approach_count : currentApproachWps.length;
         const retCnt = data.retreat_count !== undefined ? data.retreat_count : currentRetreatWps.length;
         updateWaypointsBadge(appCnt, retCnt);
+        if (data.falcon_drop_rack) {
+          updateFalconDropLiveStatus(data.falcon_drop_rack, data.status, data.robot_enabled);
+        }
 
         // Update Fixed Motion Telemetry
         const fixedDetailEl = document.getElementById('fixed-status-detail-text');
@@ -4555,20 +4735,31 @@
     let currentApproachWps = [];
     let currentRetreatWps = [];
     let editingWaypoint = null; // { type: 'approach' | 'retreat', index: number } | null
+    let currentFalconDropRack = { enabled: false, hover_dz_m: 0.06, slots: [] };
+    let editingDropSlotIdx = null;
+    let editingDropSlotBackup = null;
+    let dropNudgeStepMm = 2;
+    let dropNudgeStepDeg = 1.0;
+    let dropNudgeInFlight = false;
+    let _lastDropSlotStateSig = '';
 
     async function loadWaypoints() {
       try {
         editingWaypoint = null;
+        editingDropSlotIdx = null;
+        editingDropSlotBackup = null;
         const res = await fetch('/api/waypoints');
         const data = await res.json();
         currentApproachWps = data.approach || [];
         currentRetreatWps = data.retreat || [];
+        currentFalconDropRack = data.falcon_drop_rack || { enabled: false, hover_dz_m: 0.06, slots: [] };
         const fn = document.getElementById('wp-cfg-filename');
         if (fn && data.waypoints_file) {
           fn.innerText = "config/" + data.waypoints_file;
         }
         renderWaypointsList('approach', currentApproachWps);
         renderWaypointsList('retreat', currentRetreatWps);
+        renderFalconDropRack();
         updateWaypointsBadge(currentApproachWps.length, currentRetreatWps.length);
       } catch (err) {
         console.error("Failed to load waypoints", err);
@@ -4581,6 +4772,10 @@
         const total = (appCount || 0) + (retCount || 0);
         badge.innerText = `${total} WPs (${appCount || 0} App / ${retCount || 0} Ret)`;
       }
+      const tabApp = document.getElementById('wp-tab-cnt-app');
+      const tabRet = document.getElementById('wp-tab-cnt-ret');
+      if (tabApp) tabApp.innerText = String(appCount || 0);
+      if (tabRet) tabRet.innerText = String(retCount || 0);
     }
 
     function openEditWaypoint(type, idx, evt) {
@@ -5170,6 +5365,495 @@
     }
 
     // ==========================================
+    // FALCON DROP SLOTS (3RD SUBTAB IN WAYPOINTS EDITOR)
+    // ==========================================
+    function _computeLocalDropSummary(cfg) {
+      const slots = (cfg && Array.isArray(cfg.slots)) ? cfg.slots : [];
+      const enabledSlots = slots.filter(s => s && s.enabled !== false);
+      const emptySlots = enabledSlots.filter(s => !s.occupied);
+      const nextIdx = slots.findIndex(s => s && s.enabled !== false && !s.occupied);
+      return {
+        enabled: !!(cfg && cfg.enabled),
+        total_count: slots.length,
+        enabled_count: enabledSlots.length,
+        empty_count: emptySlots.length,
+        next_slot_index: nextIdx >= 0 ? (nextIdx + 1) : null,
+        next_slot_name: nextIdx >= 0 ? (slots[nextIdx].name || `Slot ${nextIdx + 1}`) : null,
+      };
+    }
+
+    function _renderDropRackPills(summary) {
+      const total = summary.total_count || 0;
+      const emptyCnt = summary.empty_count || 0;
+      const enabled = !!summary.enabled;
+      const tabDrop = document.getElementById('wp-tab-cnt-drop');
+      if (tabDrop) tabDrop.innerText = String(total);
+
+      const pill = document.getElementById('drop-rack-status-pill');
+      if (pill) {
+        const nxtText = summary.next_slot_index ? `Next: ${summary.next_slot_name || ('#' + summary.next_slot_index)}` : (total > 0 ? 'ALL PLACED' : 'No Slots');
+        pill.innerText = `${nxtText} | ${emptyCnt} Empty / ${total} Total`;
+        pill.style.color = (emptyCnt > 0) ? '#34d399' : '#fbbf24';
+        pill.style.borderColor = (emptyCnt > 0) ? 'rgba(16,185,129,0.35)' : 'rgba(245,158,11,0.35)';
+        pill.style.background = (emptyCnt > 0) ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.12)';
+      }
+
+      const stPill = document.getElementById('station-drop-rack-pill');
+      const stResetBtn = document.getElementById('btn-station-reset-drop');
+      if (stPill) {
+        if (!enabled) {
+          stPill.innerText = total > 0 ? `OFF (${total} Slots Configured)` : 'OFF';
+          stPill.style.color = '#94a3b8';
+          stPill.style.background = 'rgba(148,163,184,0.12)';
+          stPill.style.borderColor = 'var(--card-border)';
+          if (stResetBtn) stResetBtn.style.display = 'none';
+        } else {
+          const nxtLbl = summary.next_slot_index ? `Next: ${summary.next_slot_name || ('Slot ' + summary.next_slot_index)}` : 'RACK FULL';
+          stPill.innerText = `ON — ${nxtLbl} (${emptyCnt}/${summary.enabled_count || 0} left)`;
+          stPill.style.color = (emptyCnt > 0) ? '#34d399' : '#ef4444';
+          stPill.style.background = (emptyCnt > 0) ? 'rgba(16,185,129,0.14)' : 'rgba(239,68,68,0.14)';
+          stPill.style.borderColor = (emptyCnt > 0) ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)';
+          if (stResetBtn) stResetBtn.style.display = total > 0 ? 'inline-block' : 'none';
+        }
+      }
+    }
+
+    function updateFalconDropLiveStatus(summary, robotStatus, robotEnabled) {
+      _renderDropRackPills(summary);
+      const sig = `${summary.total_count}:${summary.empty_count}:${summary.next_slot_index}:${summary.enabled}`;
+      if (sig !== _lastDropSlotStateSig) {
+        _lastDropSlotStateSig = sig;
+        if (editingDropSlotIdx === null && currentTab === 'waypoints' && currentWaypointsSubtab === 'drop-slots') {
+          loadWaypoints();
+        }
+      }
+    }
+
+    function renderFalconDropRack() {
+      const cfg = currentFalconDropRack || { enabled: false, hover_dz_m: 0.06, slots: [] };
+      const enChk = document.getElementById('drop-rack-enabled');
+      if (enChk) enChk.checked = !!cfg.enabled;
+      const hoverInp = document.getElementById('drop-rack-hover-mm');
+      if (hoverInp) hoverInp.value = Math.round(Number(cfg.hover_dz_m ?? 0.06) * 1000);
+
+      const summary = _computeLocalDropSummary(cfg);
+      _renderDropRackPills(summary);
+
+      const container = document.getElementById('drop-slots-list');
+      if (!container) return;
+      const slots = Array.isArray(cfg.slots) ? cfg.slots : [];
+      if (slots.length === 0) {
+        container.innerHTML = `<span class="empty-queue-msg">No Falcon Drop Slots yet. Teach hole poses in <b>Teach &amp; Record &rarr; Add to Falcon Drop Slots</b> or add manually below.</span>`;
+        return;
+      }
+
+      const nextZeroIdx = slots.findIndex(s => s && s.enabled !== false && !s.occupied);
+      const rad2deg = 180.0 / Math.PI;
+      const stepMmBtn = (mm) => dropNudgeStepMm === mm
+        ? 'background:rgba(56,189,248,0.22); color:#38bdf8; border:1px solid #38bdf8; font-weight:700;'
+        : 'background:var(--surface-inset); color:var(--text-muted); border:1px solid var(--card-border);';
+      const stepDegBtn = (dg) => Math.abs(dropNudgeStepDeg - dg) < 1e-6
+        ? 'background:rgba(16,185,129,0.22); color:#34d399; border:1px solid #34d399; font-weight:700;'
+        : 'background:var(--surface-inset); color:var(--text-muted); border:1px solid var(--card-border);';
+      const nBtn = 'background:var(--card-bg-elevated); color:var(--text); border:1px solid var(--card-border); padding:4px 7px; font-size:0.73rem; font-family:var(--font-mono);';
+
+      container.innerHTML = slots.map((sl, idx) => {
+        const isEditing = (editingDropSlotIdx === idx);
+        const rDeg = (Number(sl.roll || 0) * rad2deg).toFixed(1);
+        const pDeg = (Number(sl.pitch || 0) * rad2deg).toFixed(1);
+        const yDeg = (Number(sl.yaw || 0) * rad2deg).toFixed(1);
+        const isOccupied = !!sl.occupied;
+        const isEnabled = sl.enabled !== false;
+        const isNext = (idx === nextZeroIdx);
+        const slotName = escapeHtml(sl.name || `Slot ${idx + 1}`);
+        const statusBadge = isOccupied
+          ? `<span class="wp-badge-mode" style="background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.4); cursor:pointer;" onclick="toggleDropSlotOccupied(${idx}, event)" title="Click to mark Empty">PLACED</span>`
+          : `<span class="wp-badge-mode" style="background:rgba(16,185,129,0.16); color:#34d399; border:1px solid rgba(16,185,129,0.4); cursor:pointer;" onclick="toggleDropSlotOccupied(${idx}, event)" title="Click to mark Placed">${isNext ? 'NEXT EMPTY' : 'EMPTY'}</span>`;
+        const ikBadge = (Array.isArray(sl.joints_drop) && Array.isArray(sl.joints_pre))
+          ? `<span style="color:#34d399;">IK OK</span>`
+          : `<span style="color:#fbbf24;">IK Pending</span>`;
+
+        if (!isEditing) {
+          return `
+            <div class="wp-item-row" data-index="${idx}" style="${isNext ? 'border-color:rgba(16,185,129,0.55);' : ''}${!isEnabled ? 'opacity:0.55;' : ''}" onpointerdown="startDropSlotPointerDrag(event, ${idx})" onclick="openEditDropSlot(${idx}, event)">
+              <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
+                <span class="wp-drag-handle" onclick="event.stopPropagation()" title="Drag to reorder">:::</span>
+                <input type="checkbox" ${isEnabled ? 'checked' : ''} style="width:auto; cursor:pointer;" onclick="event.stopPropagation()" onchange="toggleDropSlotEnabled(${idx}, this.checked, event)" title="Enable/Disable this slot">
+                <div class="wp-item-desc" style="flex:1; min-width:0;">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <strong>${slotName}</strong> ${statusBadge}
+                    <span class="wp-item-meta">X:${Number(sl.x).toFixed(4)}m Y:${Number(sl.y).toFixed(4)}m Z:${Number(sl.z).toFixed(4)}m</span>
+                  </div>
+                  <div style="font-size:0.72rem; color:var(--text-muted); font-family:var(--font-mono); margin-top:2px;">
+                    RPY: [${rDeg}&deg;, ${pDeg}&deg;, ${yDeg}&deg;] | Pre:${sl.duration ?? 2.0}s Drop:${sl.descend_duration ?? 1.5}s | Open:${sl.open_mm ?? 55}mm | ${ikBadge}
+                  </div>
+                </div>
+              </div>
+              <button class="queue-item-remove" onclick="removeDropSlot(${idx}, event)" title="Delete slot">X</button>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="wp-item-row wp-item-editing" onclick="event.stopPropagation()">
+            <div style="display:flex; justify-content:space-between; align-items:center; width:100%; margin-bottom:4px; flex-wrap:wrap; gap:6px;">
+              <div style="display:flex; align-items:center; gap:8px;">
+                <strong style="color:#34d399; font-size:0.86rem;">Editing ${slotName}</strong>
+                ${statusBadge}
+              </div>
+              <span style="font-size:0.72rem; font-family:var(--font-mono); color:var(--text-muted);">${ikBadge}</span>
+            </div>
+
+            <div class="wp-edit-grid-3" style="width:100%;">
+              <div class="wp-inline-field"><label class="wp-inline-label">Slot Name</label><input type="text" class="wp-inline-input" id="drop-edit-name-${idx}" value="${slotName}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Open Width (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="drop-edit-open-${idx}" value="${sl.open_mm ?? 55}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Pre-Drop Dur (s)</label><input type="number" step="0.1" min="0.2" class="wp-inline-input" id="drop-edit-dur-${idx}" value="${sl.duration ?? 2.0}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">X (m)</label><input type="number" step="0.001" class="wp-inline-input" id="drop-edit-x-${idx}" value="${Number(sl.x).toFixed(4)}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Y (m)</label><input type="number" step="0.001" class="wp-inline-input" id="drop-edit-y-${idx}" value="${Number(sl.y).toFixed(4)}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Z (m)</label><input type="number" step="0.001" min="0.01" class="wp-inline-input" id="drop-edit-z-${idx}" value="${Number(sl.z).toFixed(4)}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Roll (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="drop-edit-rdeg-${idx}" value="${rDeg}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Pitch (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="drop-edit-pdeg-${idx}" value="${pDeg}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Yaw (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="drop-edit-ydeg-${idx}" value="${yDeg}"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Descend/Retract Dur (s)</label><input type="number" step="0.1" min="0.2" class="wp-inline-input" id="drop-edit-ddur-${idx}" value="${sl.descend_duration ?? 1.5}"></div>
+            </div>
+
+            <!-- 6-Axis Precision Nudge Pad (Auto-Saves & IK-Validated) -->
+            <div style="width:100%; background:var(--surface-inset); border:1px solid rgba(56,189,248,0.22); border-radius:6px; padding:8px; margin-top:6px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                <span style="font-size:0.72rem; font-weight:700; color:#38bdf8; text-transform:uppercase; letter-spacing:0.4px;">6-Axis Nudge Pad (Auto-Saves &amp; Checks IK)</span>
+                <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                  <div style="display:flex; gap:3px; align-items:center;">
+                    <span style="font-size:0.68rem; color:var(--text-faint);">XYZ:</span>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.69rem; ${stepMmBtn(1)}" onclick="setDropNudgeMm(1, event)">1mm</button>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.69rem; ${stepMmBtn(2)}" onclick="setDropNudgeMm(2, event)">2mm</button>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.69rem; ${stepMmBtn(5)}" onclick="setDropNudgeMm(5, event)">5mm</button>
+                  </div>
+                  <div style="display:flex; gap:3px; align-items:center;">
+                    <span style="font-size:0.68rem; color:var(--text-faint);">RPY:</span>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.69rem; ${stepDegBtn(0.5)}" onclick="setDropNudgeDeg(0.5, event)">0.5&deg;</button>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.69rem; ${stepDegBtn(1.0)}" onclick="setDropNudgeDeg(1.0, event)">1&deg;</button>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.69rem; ${stepDegBtn(2.0)}" onclick="setDropNudgeDeg(2.0, event)">2&deg;</button>
+                  </div>
+                </div>
+              </div>
+              <div style="display:grid; grid-template-columns:repeat(6, 1fr); gap:4px;">
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'x', -1, event)">-X</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'x', 1, event)">+X</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'y', -1, event)">-Y</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'y', 1, event)">+Y</button>
+                <button type="button" class="btn-sm" style="${nBtn} color:#fbbf24;" onclick="nudgeDropSlot(${idx}, 'z', -1, event)">-Z</button>
+                <button type="button" class="btn-sm" style="${nBtn} color:#34d399;" onclick="nudgeDropSlot(${idx}, 'z', 1, event)">+Z</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'roll', -1, event)">-Roll</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'roll', 1, event)">+Roll</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'pitch', -1, event)">-Pitch</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'pitch', 1, event)">+Pitch</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'yaw', -1, event)">-Yaw</button>
+                <button type="button" class="btn-sm" style="${nBtn}" onclick="nudgeDropSlot(${idx}, 'yaw', 1, event)">+Yaw</button>
+              </div>
+            </div>
+
+            <!-- Hardware Test Bar (No Gripper Change) -->
+            <div style="display:flex; justify-content:space-between; align-items:center; width:100%; flex-wrap:wrap; gap:8px; margin-top:8px;">
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" id="btn-test-slot-pre-${idx}" class="btn-sm" style="background:rgba(56,189,248,0.14); color:#38bdf8; border:1px solid rgba(56,189,248,0.35);" onclick="testDropSlot(${idx}, 'pre_drop', event)">Go Pre-Drop (+Z)</button>
+                <button type="button" id="btn-test-slot-desc-${idx}" class="btn-sm" style="background:rgba(245,158,11,0.14); color:#fbbf24; border:1px solid rgba(245,158,11,0.35);" onclick="testDropSlot(${idx}, 'descend', event)">Descend to Drop (-Z)</button>
+                <button type="button" id="btn-test-slot-ret-${idx}" class="btn-sm" style="background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.35);" onclick="testDropSlot(${idx}, 'retract', event)">Retract +Z</button>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button type="button" class="btn-sm" onclick="closeEditDropSlot(event, false)">Cancel</button>
+                <button type="button" class="btn-sm btn-primary" onclick="closeEditDropSlot(event, true)">Done &amp; Save</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function setDropNudgeMm(mm, evt) {
+      if (evt) evt.stopPropagation();
+      dropNudgeStepMm = mm;
+      renderFalconDropRack();
+    }
+
+    function setDropNudgeDeg(deg, evt) {
+      if (evt) evt.stopPropagation();
+      dropNudgeStepDeg = deg;
+      renderFalconDropRack();
+    }
+
+    function openEditDropSlot(idx, evt) {
+      if (Date.now() < _suppressWpClickUntil) return;
+      if (evt && evt.target && (evt.target.closest('.queue-item-remove') || evt.target.closest('.wp-drag-handle'))) return;
+      const slots = currentFalconDropRack.slots || [];
+      if (!slots[idx]) return;
+      editingDropSlotIdx = idx;
+      editingDropSlotBackup = JSON.parse(JSON.stringify(slots[idx]));
+      renderFalconDropRack();
+    }
+
+    async function closeEditDropSlot(evt, save = true) {
+      if (evt) evt.stopPropagation();
+      if (editingDropSlotIdx === null) return;
+      if (save) {
+        const okRead = applyDropSlotEdits(editingDropSlotIdx);
+        if (!okRead) return;
+        const okSave = await saveFalconDropRack(true, true);
+        if (!okSave) return;
+      } else if (editingDropSlotBackup && currentFalconDropRack.slots[editingDropSlotIdx]) {
+        currentFalconDropRack.slots[editingDropSlotIdx] = editingDropSlotBackup;
+      }
+      editingDropSlotIdx = null;
+      editingDropSlotBackup = null;
+      renderFalconDropRack();
+    }
+
+    function applyDropSlotEdits(idx) {
+      const sl = (currentFalconDropRack.slots || [])[idx];
+      if (!sl) return false;
+      const deg2rad = Math.PI / 180.0;
+      const x = parseFloat(document.getElementById(`drop-edit-x-${idx}`)?.value);
+      const y = parseFloat(document.getElementById(`drop-edit-y-${idx}`)?.value);
+      const z = parseFloat(document.getElementById(`drop-edit-z-${idx}`)?.value);
+      const rDeg = parseFloat(document.getElementById(`drop-edit-rdeg-${idx}`)?.value);
+      const pDeg = parseFloat(document.getElementById(`drop-edit-pdeg-${idx}`)?.value);
+      const yDeg = parseFloat(document.getElementById(`drop-edit-ydeg-${idx}`)?.value);
+      if (![x, y, z, rDeg, pDeg, yDeg].every(Number.isFinite)) {
+        alert('All XYZ and Roll/Pitch/Yaw values must be valid numbers.');
+        return false;
+      }
+      sl.name = (document.getElementById(`drop-edit-name-${idx}`)?.value || `Slot ${idx + 1}`).trim() || `Slot ${idx + 1}`;
+      sl.x = Number(x.toFixed(4));
+      sl.y = Number(y.toFixed(4));
+      sl.z = Number(z.toFixed(4));
+      sl.roll = Number((rDeg * deg2rad).toFixed(4));
+      sl.pitch = Number((pDeg * deg2rad).toFixed(4));
+      sl.yaw = Number((yDeg * deg2rad).toFixed(4));
+      sl.duration = Math.max(0.2, parseFloat(document.getElementById(`drop-edit-dur-${idx}`)?.value) || 2.0);
+      sl.descend_duration = Math.max(0.2, parseFloat(document.getElementById(`drop-edit-ddur-${idx}`)?.value) || 1.5);
+      sl.open_mm = Math.max(0, Math.min(96, Math.round(parseFloat(document.getElementById(`drop-edit-open-${idx}`)?.value ?? 55) || 0)));
+      return true;
+    }
+
+    async function saveFalconDropRack(saveToDisk = true, resolveIk = false) {
+      const enChk = document.getElementById('drop-rack-enabled');
+      const hoverInp = document.getElementById('drop-rack-hover-mm');
+      if (enChk) currentFalconDropRack.enabled = !!enChk.checked;
+      if (hoverInp) {
+        const mm = parseFloat(hoverInp.value);
+        currentFalconDropRack.hover_dz_m = Number.isFinite(mm) ? Math.max(0, Math.min(0.20, mm / 1000.0)) : 0.06;
+      }
+      try {
+        const res = await fetch('/api/waypoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'update_falcon_drop_rack',
+            falcon_drop_rack: currentFalconDropRack,
+            resolve_ik: !!resolveIk,
+            save_to_disk: saveToDisk,
+          })
+        });
+        const data = await res.json();
+        if (!data.success) {
+          showToast(data.error || 'Failed to save Drop Rack config');
+          return false;
+        }
+        currentFalconDropRack = data.falcon_drop_rack || currentFalconDropRack;
+        renderFalconDropRack();
+        if (saveToDisk) showToast('Falcon Drop Slots saved to ' + (data.file || 'waypoints.yaml'));
+        return true;
+      } catch (err) {
+        showToast('Failed to update Drop Slots: ' + err);
+        return false;
+      }
+    }
+
+    async function nudgeDropSlot(idx, axis, sign, evt) {
+      if (evt) evt.stopPropagation();
+      if (dropNudgeInFlight) return;
+      const isRot = ['roll', 'pitch', 'yaw'].includes(axis);
+      const delta = isRot ? (sign * dropNudgeStepDeg * Math.PI / 180.0) : (sign * dropNudgeStepMm / 1000.0);
+      dropNudgeInFlight = true;
+      try {
+        const res = await fetch('/api/waypoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'nudge_drop_slot',
+            index: idx,
+            axis: axis,
+            delta: delta,
+          })
+        });
+        const data = await res.json();
+        if (!data.success) {
+          showToast(data.error || 'Drop slot nudge rejected by IK/safety guard');
+          return;
+        }
+        currentFalconDropRack = data.falcon_drop_rack || currentFalconDropRack;
+        renderFalconDropRack();
+        const unitStr = isRot ? `${sign > 0 ? '+' : '-'}${dropNudgeStepDeg}°` : `${sign > 0 ? '+' : '-'}${dropNudgeStepMm}mm`;
+        showToast(`Slot #${idx + 1} nudged (${axis.toUpperCase()} ${unitStr}) & saved!`);
+      } catch (err) {
+        showToast('Nudge failed: ' + err);
+      } finally {
+        dropNudgeInFlight = false;
+      }
+    }
+
+    async function captureLiveArmPoseToDropSlotForm() {
+      try {
+        const res = await fetch('/api/teach/pose');
+        const data = await res.json();
+        if (!data || !data.cartesian) {
+          showToast('Live pose unavailable.');
+          return;
+        }
+        const c = data.cartesian;
+        const r2d = 180.0 / Math.PI;
+        document.getElementById('drop-add-x').value = Number(c.x).toFixed(4);
+        document.getElementById('drop-add-y').value = Number(c.y).toFixed(4);
+        document.getElementById('drop-add-z').value = Number(c.z).toFixed(4);
+        document.getElementById('drop-add-roll-deg').value = (Number(c.roll) * r2d).toFixed(1);
+        document.getElementById('drop-add-pitch-deg').value = (Number(c.pitch) * r2d).toFixed(1);
+        document.getElementById('drop-add-yaw-deg').value = (Number(c.yaw) * r2d).toFixed(1);
+        if (Array.isArray(data.joints) && data.joints.length === 6) {
+          window._capturedDropSlotSeed = data.joints.map(Number);
+        }
+        showToast('Captured live arm XYZ + RPY into Drop Slot form!');
+      } catch (err) {
+        showToast('Failed to capture arm pose: ' + err);
+      }
+    }
+
+    async function addDropSlotManual() {
+      const deg2rad = Math.PI / 180.0;
+      const x = parseFloat(document.getElementById('drop-add-x')?.value);
+      const y = parseFloat(document.getElementById('drop-add-y')?.value);
+      const z = parseFloat(document.getElementById('drop-add-z')?.value);
+      const rDeg = parseFloat(document.getElementById('drop-add-roll-deg')?.value);
+      const pDeg = parseFloat(document.getElementById('drop-add-pitch-deg')?.value);
+      const yDeg = parseFloat(document.getElementById('drop-add-yaw-deg')?.value);
+      if (![x, y, z, rDeg, pDeg, yDeg].every(Number.isFinite)) {
+        alert('Please enter finite numbers for XYZ and Roll/Pitch/Yaw.');
+        return;
+      }
+      const slots = currentFalconDropRack.slots || [];
+      const newSlot = {
+        name: `Slot ${slots.length + 1}`,
+        x: Number(x.toFixed(4)),
+        y: Number(y.toFixed(4)),
+        z: Number(z.toFixed(4)),
+        roll: Number((rDeg * deg2rad).toFixed(4)),
+        pitch: Number((pDeg * deg2rad).toFixed(4)),
+        yaw: Number((yDeg * deg2rad).toFixed(4)),
+        duration: Math.max(0.2, parseFloat(document.getElementById('drop-add-dur')?.value) || 2.0),
+        descend_duration: Math.max(0.2, parseFloat(document.getElementById('drop-add-desc-dur')?.value) || 1.5),
+        open_mm: Math.max(0, Math.min(96, Math.round(parseFloat(document.getElementById('drop-add-open-mm')?.value ?? 55) || 55))),
+        enabled: true,
+        occupied: false,
+      };
+      if (Array.isArray(window._capturedDropSlotSeed) && window._capturedDropSlotSeed.length === 6) {
+        newSlot.joints_drop = window._capturedDropSlotSeed;
+        window._capturedDropSlotSeed = null;
+      }
+      const backupSlots = JSON.parse(JSON.stringify(slots));
+      currentFalconDropRack.slots.push(newSlot);
+      const ok = await saveFalconDropRack(true, true);
+      if (!ok) {
+        currentFalconDropRack.slots = backupSlots;
+        renderFalconDropRack();
+      }
+    }
+
+    async function removeDropSlot(idx, evt) {
+      if (evt) evt.stopPropagation();
+      if (editingDropSlotIdx === idx) editingDropSlotIdx = null;
+      else if (editingDropSlotIdx !== null && editingDropSlotIdx > idx) editingDropSlotIdx--;
+      currentFalconDropRack.slots.splice(idx, 1);
+      await saveFalconDropRack(true, false);
+    }
+
+    async function toggleDropSlotEnabled(idx, checked, evt) {
+      if (evt) evt.stopPropagation();
+      const sl = (currentFalconDropRack.slots || [])[idx];
+      if (!sl) return;
+      sl.enabled = !!checked;
+      await saveFalconDropRack(true, false);
+    }
+
+    async function toggleDropSlotOccupied(idx, evt) {
+      if (evt) evt.stopPropagation();
+      try {
+        const res = await fetch('/api/waypoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'toggle_drop_slot_occupied', index: idx })
+        });
+        const data = await res.json();
+        if (data.success && data.falcon_drop_rack) {
+          currentFalconDropRack = data.falcon_drop_rack;
+          renderFalconDropRack();
+        }
+      } catch (err) {
+        showToast('Failed to toggle slot status: ' + err);
+      }
+    }
+
+    async function resetAllDropSlotsEmpty() {
+      try {
+        const res = await fetch('/api/waypoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'reset_drop_slots' })
+        });
+        const data = await res.json();
+        if (data.success && data.falcon_drop_rack) {
+          currentFalconDropRack = data.falcon_drop_rack;
+          renderFalconDropRack();
+          showToast('All Falcon Drop Slots reset to Empty!');
+        }
+      } catch (err) {
+        showToast('Failed to reset slots: ' + err);
+      }
+    }
+
+    async function testDropSlot(idx, step, evt) {
+      if (evt) evt.stopPropagation();
+      // Save any pending inline numeric edits before moving
+      if (editingDropSlotIdx === idx) {
+        if (!applyDropSlotEdits(idx)) return;
+        const okSave = await saveFalconDropRack(true, true);
+        if (!okSave) return;
+      }
+      try {
+        const res = await fetch('/api/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'test_drop_slot', index: idx, step: step })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`Testing Slot #${idx + 1} (${step})...`);
+        } else {
+          showToast(data.error || 'Test move rejected');
+        }
+      } catch (err) {
+        showToast('Test slot error: ' + err);
+      }
+    }
+
+    function startDropSlotPointerDrag(event, idx) {
+      if (editingDropSlotIdx !== null) return;
+      _startListPointerDrag(event, 'drop-slots-list', idx, async (fromIdx, toIdx) => {
+        const [moved] = currentFalconDropRack.slots.splice(fromIdx, 1);
+        currentFalconDropRack.slots.splice(toIdx, 0, moved);
+        await saveFalconDropRack(true, false);
+        showToast(`Drop Slot #${fromIdx + 1} moved to #${toIdx + 1} and saved!`);
+      });
+    }
+
+    // ==========================================
     // FIXED MOTION SEQUENTIAL RUNNER (JOINT-SPACE POS_VEL)
     // ==========================================
     let currentFixedWps = [];
@@ -5455,6 +6139,20 @@
       renderFixedWaypointsList();
     }
 
+    async function _requestNudgeSeededIk(jointsRad, axis, delta) {
+      const res = await fetch('/api/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'nudge_fixed_waypoint',
+          joints: jointsRad,
+          axis: axis,
+          delta: delta,
+        })
+      });
+      return await res.json();
+    }
+
     async function nudgeFixedWaypoint(idx, axis, sign, evt) {
       if (evt) evt.stopPropagation();
       if (fixedNudgeInFlight) return;
@@ -5469,17 +6167,7 @@
 
       fixedNudgeInFlight = true;
       try {
-        const res = await fetch('/api/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'nudge_fixed_waypoint',
-            joints: wp.joints,
-            axis: axis,
-            delta: delta,
-          })
-        });
-        const data = await res.json();
+        const data = await _requestNudgeSeededIk(wp.joints, axis, delta);
         if (!data.success) {
           showToast(data.error || 'Cartesian nudge rejected by safety/IK guard.');
           return;
@@ -6750,7 +7438,7 @@
           if (target === 'fixed_sequence') {
             loadFixedWaypoints();
           }
-          if (target === 'rack_post_retreat') {
+          if (target === 'rack_post_retreat' || target === 'rack_lid_post_retreat') {
             loadRackPicking('rack');
           }
           if (target === 'well_plate_post_retreat') {
@@ -7455,6 +8143,8 @@
         editingIdx: null,
         editingBackup: null,
         placeGenIdx: null,
+        nudgeStepMm: 2,
+        syncNeighborXy: true,
       },
       well_plate: {
         api: '/api/well-plate',
@@ -7468,6 +8158,8 @@
         editingIdx: null,
         editingBackup: null,
         placeGenIdx: null,
+        nudgeStepMm: 2,
+        syncNeighborXy: true,
       },
     };
     let currentRackConfig = null;
@@ -7531,6 +8223,37 @@
       setV('dur-lift', dur.lift_z_s ?? 0.8);
       setV('dur-out', dur.slide_out_s ?? 1.8);
 
+      const tsEl = document.getElementById(`${p}-two-stage-mode`);
+      const seqBox = document.getElementById(`${p}-seq-order-box`);
+      const seqEl = document.getElementById(`${p}-sequence-order`);
+      const ovBox = document.getElementById(`${p}-lid-overrides-box`);
+      const lidCard = document.getElementById(`${p}-lid-post-retreat-card`);
+      const prTitle = document.getElementById(`${p}-post-retreat-title`);
+      const twoStage = Boolean(rc.two_stage_mode);
+      if (tsEl) tsEl.checked = twoStage;
+      if (seqEl) seqEl.value = (rc.sequence_order === 'lids_first') ? 'lids_first' : 'per_floor';
+      if (seqBox) seqBox.style.display = twoStage ? 'flex' : 'none';
+      if (ovBox) ovBox.style.display = twoStage ? 'block' : 'none';
+      if (lidCard) lidCard.style.display = twoStage ? 'block' : 'none';
+      if (prTitle) {
+        prTitle.innerText = twoStage
+          ? 'DISH DOCK POST-RETREAT WAYPOINTS (DISH TRANSFER / PLACE)'
+          : 'POST-RETREAT WAYPOINTS (TRANSFER / PLACE)';
+      }
+
+      const ov = rc.lid_overrides || {};
+      const setOpt = (id, v, mult = 1) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.value = (v !== undefined && v !== null) ? (mult === 1000 ? Math.round(Number(v) * 1000) : v) : '';
+      };
+      setOpt(`${p}-lid-ov-dx-pre`, ov.dx_pre_m);
+      setOpt(`${p}-lid-ov-dy`, ov.dy_m);
+      setOpt(`${p}-lid-ov-slide-x`, ov.slide_x_m);
+      setOpt(`${p}-lid-ov-lift-z`, ov.lift_z_m);
+      setOpt(`${p}-lid-ov-open-mm`, ov.open_m, 1000);
+      setOpt(`${p}-lid-ov-close-force`, ov.close_force_nm);
+
       const sj = rc.seed_joints || [0.8482, -1.2741, -0.4555, -0.8186, 0.8482, 0.0];
       for (let i = 0; i < 6; i++) {
         setV(`seed-${i}`, _radToDegStr(sj[i] ?? 0.0, 1));
@@ -7582,9 +8305,44 @@
         lift_z_s: Math.max(0.2, numV('dur-lift', 0.8)),
         slide_out_s: Math.max(0.2, numV('dur-out', 1.8)),
       };
+      const optF = (id, scale = 1) => {
+        const el = document.getElementById(id);
+        if (!el || String(el.value).trim() === '') return null;
+        const v = parseFloat(el.value);
+        return Number.isFinite(v) ? (scale === 1000 ? Math.round(v) / 1000.0 : v) : null;
+      };
+      const tsEl = document.getElementById(`${p}-two-stage-mode`);
+      if (tsEl) base.two_stage_mode = Boolean(tsEl.checked);
+      const seqEl = document.getElementById(`${p}-sequence-order`);
+      if (seqEl) base.sequence_order = (seqEl.value === 'lids_first') ? 'lids_first' : 'per_floor';
+      if (document.getElementById(`${p}-lid-ov-dx-pre`)) {
+        base.lid_overrides = {
+          dx_pre_m: optF(`${p}-lid-ov-dx-pre`),
+          dy_m: optF(`${p}-lid-ov-dy`),
+          slide_x_m: optF(`${p}-lid-ov-slide-x`),
+          lift_z_m: optF(`${p}-lid-ov-lift-z`),
+          open_m: optF(`${p}-lid-ov-open-mm`, 1000),
+          close_force_nm: optF(`${p}-lid-ov-close-force`),
+        };
+      }
       base.seed_joints = [0, 1, 2, 3, 4, 5].map(i => _degToRad(numV(`seed-${i}`, 0.0)));
+      base.lid_post_retreat_waypoints = _sanitizeFixedWpsForSave(base.lid_post_retreat_waypoints || []);
       base.post_retreat_waypoints = _sanitizeFixedWpsForSave(base.post_retreat_waypoints || []);
       return base;
+    }
+
+    function _attachRackPostRetreatFks(cfg, data) {
+      if (!cfg || !data) return;
+      if (Array.isArray(data.post_retreat_waypoints_fk) && Array.isArray(cfg.post_retreat_waypoints)) {
+        cfg.post_retreat_waypoints.forEach((wp, i) => {
+          if (data.post_retreat_waypoints_fk[i]) wp._fk = data.post_retreat_waypoints_fk[i];
+        });
+      }
+      if (Array.isArray(data.lid_post_retreat_waypoints_fk) && Array.isArray(cfg.lid_post_retreat_waypoints)) {
+        cfg.lid_post_retreat_waypoints.forEach((wp, i) => {
+          if (data.lid_post_retreat_waypoints_fk[i]) wp._fk = data.lid_post_retreat_waypoints_fk[i];
+        });
+      }
     }
 
     async function loadRackPicking(profile = 'rack') {
@@ -7595,15 +8353,12 @@
         st.config = data[st.cfgKey] || data.rack_picking;
         st.plan = data.computed_floors || null;
         st.markerXyz = data.marker_xyz || null;
-        if (st.config && Array.isArray(data.post_retreat_waypoints_fk)) {
-          st.config.post_retreat_waypoints.forEach((wp, i) => {
-            if (data.post_retreat_waypoints_fk[i]) wp._fk = data.post_retreat_waypoints_fk[i];
-          });
-        }
+        _attachRackPostRetreatFks(st.config, data);
         _syncRackAliases(profile);
         _populateRackForm(st.config, profile);
         renderRackFloorsList(profile);
-        renderRackPostRetreatList(profile);
+        renderRackPostRetreatList(profile, 'lid_post_retreat_waypoints');
+        renderRackPostRetreatList(profile, 'post_retreat_waypoints');
       } catch (err) {
         console.error(`Failed to load ${st.label} config:`, err);
       }
@@ -7622,18 +8377,21 @@
         if (data.success) {
           st.config = data[st.cfgKey] || data.rack_picking;
           st.plan = data.computed_floors || null;
-          if (st.config && Array.isArray(data.post_retreat_waypoints_fk)) {
-            st.config.post_retreat_waypoints.forEach((wp, i) => {
-              if (data.post_retreat_waypoints_fk[i]) wp._fk = data.post_retreat_waypoints_fk[i];
-            });
-          }
+          _attachRackPostRetreatFks(st.config, data);
           _syncRackAliases(profile);
+          _populateRackForm(st.config, profile);
           renderRackFloorsList(profile);
           if (persistDisk) showToast(`${st.label} configuration saved!`);
         }
       } catch (err) {
         showToast(`Error saving ${st.label} config: ` + err);
       }
+    }
+
+    async function onRackTwoStageToggle(profile = 'rack') {
+      await saveRackConfig(true, profile);
+      renderRackPostRetreatList(profile, 'lid_post_retreat_waypoints');
+      renderRackPostRetreatList(profile, 'post_retreat_waypoints');
     }
 
     async function onRackGeometryChange(profile = 'rack') {
@@ -7718,7 +8476,10 @@
         _syncRackAliases(profile);
         _populateRackForm(st.config, profile);
         renderRackFloorsList(profile);
-        showToast(targetKind === 'floor_z' ? `Updated Floor #${floorIdx + 1} Z offset from live pose!` : 'Updated Pregrasp XY offsets from live pose!');
+        const lbl = targetKind === 'floor_lid_z'
+          ? `Updated Floor #${floorIdx + 1} Lid Z offset from live pose!`
+          : (targetKind === 'floor_z' ? `Updated Floor #${floorIdx + 1} Dish Z offset from live pose!` : 'Updated Pregrasp XY offsets from live pose!');
+        showToast(lbl);
       } catch (err) {
         showToast('Offset calibration error: ' + err);
       }
@@ -7729,11 +8490,17 @@
       if (!st.config) return;
       const floors = st.config.floors || [];
       const prevDz = floors.length > 0 ? Number(floors[floors.length - 1].dz_m ?? -0.04) : -0.01;
-      floors.push({
+      const newDz = Math.round((prevDz - 0.030) * 10000) / 10000;
+      const flObj = {
         name: `Floor ${floors.length + 1}`,
-        dz_m: Math.round((prevDz - 0.030) * 10000) / 10000,
+        dz_m: newDz,
         enabled: true,
-      });
+      };
+      if (st.config.two_stage_mode) {
+        flObj.lid_dz_m = Math.round((newDz + 0.002) * 10000) / 10000;
+        flObj.lid_enabled = true;
+      }
+      floors.push(flObj);
       st.config.floors = floors;
       renderRackFloorsList(profile);
       saveRackConfig(true, profile);
@@ -7750,15 +8517,28 @@
     function updateRackFloorField(idx, field, val, profile = 'rack') {
       const st = _getRackState(profile);
       if (!st.config || !st.config.floors[idx]) return;
-      if (field === 'dz_m') {
+      if (field === 'dz_m' || field === 'lid_dz_m') {
         const f = parseFloat(val);
-        if (Number.isFinite(f)) st.config.floors[idx].dz_m = f;
-      } else if (field === 'enabled') {
-        st.config.floors[idx].enabled = Boolean(val);
+        if (Number.isFinite(f)) st.config.floors[idx][field] = f;
+      } else if (field === 'enabled' || field === 'lid_enabled') {
+        st.config.floors[idx][field] = Boolean(val);
       } else if (field === 'name') {
         st.config.floors[idx].name = String(val || `Floor ${idx + 1}`);
       }
       saveRackConfig(false, profile);
+    }
+
+    function _formatStagePlanSummary(pf, labelTag = '') {
+      if (!pf) return '';
+      const pre = pf.pregrasp_pose || {};
+      const gr = pf.grasp_pose || {};
+      const liftPose = pf.lift_pose || gr;
+      const retPose = pf.retreat_pose || pre;
+      const liftMm = Math.round(Number(pf.lift_z_m ?? 0) * 1000);
+      const pfx = labelTag ? `<strong style="color:${labelTag === 'LID' ? '#fbbf24' : '#38bdf8'};">[${labelTag}]</strong> ` : '';
+      return liftMm > 0
+        ? `${pfx}Pre: (${Number(pre.x).toFixed(3)}, ${Number(pre.y).toFixed(3)}, ${Number(pre.z).toFixed(3)}) &rarr; +X: (${Number(gr.x).toFixed(3)}, ${Number(gr.z).toFixed(3)}) &rarr; +${liftMm}mm: (${Number(liftPose.z).toFixed(3)}) &rarr; -X: (${Number(retPose.x).toFixed(3)}, ${Number(retPose.z).toFixed(3)})`
+        : `${pfx}Pre/Ret: (${Number(pre.x).toFixed(3)}, ${Number(pre.y).toFixed(3)}, ${Number(pre.z).toFixed(3)}) &rarr; +X: (${Number(gr.x).toFixed(3)})`;
     }
 
     function renderRackFloorsList(profile = 'rack') {
@@ -7767,6 +8547,7 @@
       if (!container || !st.config) return;
       const floors = st.config.floors || [];
       const mid = st.config?.marker?.marker_id ?? st.defaultMarkerId;
+      const twoStage = Boolean(st.config.two_stage_mode);
       if (floors.length === 0) {
         container.innerHTML = `<div style="text-align:center; padding:18px; color:var(--text-faint); font-size:0.82rem;">No floors configured. Click + Add Floor.</div>`;
         return;
@@ -7776,57 +8557,89 @@
         const pf = planFloors[idx];
         let planHtml = `<span style="color:var(--text-faint);">Scan AprilTag #${mid} to preview XYZ &amp; IK status</span>`;
         if (pf) {
-          const pre = pf.pregrasp_pose || {};
-          const gr = pf.grasp_pose || {};
-          const liftPose = pf.lift_pose || gr;
-          const retPose = pf.retreat_pose || pre;
-          const liftMm = Math.round(Number(pf.lift_z_m ?? st.config?.offsets?.lift_z_m ?? 0) * 1000);
           const statusTag = pf.valid
             ? `<span class="wp-badge" style="background:rgba(16,185,129,0.16); color:#34d399;">IK READY</span>`
             : `<span class="wp-badge" style="background:rgba(239,68,68,0.18); color:#f87171;">${pf.error || 'IK INVALID'}</span>`;
-          planHtml = liftMm > 0
-            ? `${statusTag} Pre: (${Number(pre.x).toFixed(3)}, ${Number(pre.y).toFixed(3)}, ${Number(pre.z).toFixed(3)}) &rarr; Grasp +X: (${Number(gr.x).toFixed(3)}, ${Number(gr.z).toFixed(3)}) &rarr; Lift +${liftMm}mm: (${Number(liftPose.z).toFixed(3)}) &rarr; Ret -X: (${Number(retPose.x).toFixed(3)}, ${Number(retPose.z).toFixed(3)})`
-            : `${statusTag} Pre/Ret: (${Number(pre.x).toFixed(3)}, ${Number(pre.y).toFixed(3)}, ${Number(pre.z).toFixed(3)}) &rarr; Grasp +X: (${Number(gr.x).toFixed(3)})`;
+          if (twoStage && pf.lid_enabled !== false && pf.lid_plan) {
+            planHtml = `${statusTag}<div style="margin-top:3px;">${_formatStagePlanSummary(pf.lid_plan, 'LID')}</div><div style="margin-top:2px;">${_formatStagePlanSummary(pf, 'DISH')}</div>`;
+          } else {
+            planHtml = `${statusTag} ${_formatStagePlanSummary(pf, twoStage ? 'DISH' : '')}`;
+          }
         }
         const mmVal = Math.round(Number(fl.dz_m || 0) * 1000);
+        const lidDz = Number(fl.lid_dz_m ?? (Number(fl.dz_m || 0) + 0.002));
+        const lidMmVal = Math.round(lidDz * 1000);
+        const lidRowHtml = twoStage ? `
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:6px; padding-top:6px; border-top:1px dashed rgba(255,255,255,0.08);">
+            <label style="display:flex; align-items:center; gap:5px; font-size:0.74rem; font-weight:600; color:#fbbf24; width:96px; cursor:pointer;">
+              <input type="checkbox" ${fl.lid_enabled !== false ? 'checked' : ''} onchange="updateRackFloorField(${idx}, 'lid_enabled', this.checked, '${profile}')">
+              Pick Lid
+            </label>
+            <label style="font-size:0.74rem; color:var(--text-muted);">Lid Z (m):
+              <input type="number" step="0.001" value="${lidDz.toFixed(4)}" onchange="updateRackFloorField(${idx}, 'lid_dz_m', this.value, '${profile}')" style="width:78px; padding:4px 6px; background:var(--bg); color:#fbbf24; border:1px solid var(--card-border); border-radius:4px; font-family:var(--font-mono); font-size:0.78rem;">
+            </label>
+            <span style="font-size:0.72rem; color:var(--text-faint); font-family:var(--font-mono);">(${lidMmVal} mm)</span>
+            <div style="margin-left:auto;">
+              <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(245,158,11,0.14); color:#fbbf24; border:1px solid rgba(245,158,11,0.3);" onclick="computeRackOffsetFromLive('floor_lid_z', ${idx}, '${profile}')" title="Set Lid Z offset from current live arm pose">Use Live Lid Z</button>
+            </div>
+          </div>
+        ` : '';
         return `
           <div style="background:var(--surface-inset); border:1px solid var(--card-border-subtle); border-radius:6px; padding:8px 10px;">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <input type="checkbox" ${fl.enabled ? 'checked' : ''} onchange="updateRackFloorField(${idx}, 'enabled', this.checked, '${profile}')" title="Include this floor">
               <input type="text" value="${fl.name || `Floor ${idx + 1}`}" onchange="updateRackFloorField(${idx}, 'name', this.value, '${profile}')" style="width:92px; padding:4px 6px; background:var(--bg); color:#fff; border:1px solid var(--card-border); border-radius:4px; font-size:0.80rem; font-weight:600;">
-              <label style="font-size:0.74rem; color:var(--text-muted);">Z Offset (m):
-                <input type="number" step="0.002" value="${Number(fl.dz_m ?? -0.04).toFixed(3)}" onchange="updateRackFloorField(${idx}, 'dz_m', this.value, '${profile}')" style="width:76px; padding:4px 6px; background:var(--bg); color:#38bdf8; border:1px solid var(--card-border); border-radius:4px; font-family:var(--font-mono); font-size:0.78rem;">
+              <label style="font-size:0.74rem; color:var(--text-muted);">${twoStage ? 'Dish Z (m):' : 'Z Offset (m):'}
+                <input type="number" step="0.001" value="${Number(fl.dz_m ?? -0.04).toFixed(4)}" onchange="updateRackFloorField(${idx}, 'dz_m', this.value, '${profile}')" style="width:78px; padding:4px 6px; background:var(--bg); color:#38bdf8; border:1px solid var(--card-border); border-radius:4px; font-family:var(--font-mono); font-size:0.78rem;">
               </label>
               <span style="font-size:0.72rem; color:var(--text-faint); font-family:var(--font-mono);">(${mmVal} mm)</span>
               <div style="margin-left:auto; display:flex; gap:5px;">
-                <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(56,189,248,0.14); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);" onclick="computeRackOffsetFromLive('floor_z', ${idx}, '${profile}')" title="Set Z offset from current live arm pose">Use Live Z</button>
+                <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(56,189,248,0.14); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);" onclick="computeRackOffsetFromLive('floor_z', ${idx}, '${profile}')" title="Set Z offset from current live arm pose">${twoStage ? 'Use Live Dish Z' : 'Use Live Z'}</button>
                 <button type="button" class="btn-sm" style="padding:3px 7px; font-size:0.71rem; background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.3);" onclick="startRackExecution([${idx}], '${profile}')" title="Run only this floor">Run</button>
                 <button type="button" class="queue-item-remove" onclick="removeRackFloor(${idx}, '${profile}')" title="Remove floor">X</button>
               </div>
             </div>
+            ${lidRowHtml}
             <div style="font-size:0.72rem; font-family:var(--font-mono); color:var(--text-muted); margin-top:5px;">${planHtml}</div>
           </div>
         `;
       }).join('');
     }
 
-    function toggleRackPrGripFields(profile = 'rack') {
-      const p = _getRackState(profile).prefix;
-      const g = document.getElementById(`${p}-pr-grip`)?.value;
-      const fBox = document.getElementById(`${p}-pr-force-box`);
-      const oBox = document.getElementById(`${p}-pr-open-box`);
+    function _rackQueueMeta(profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const st = _getRackState(profile);
+      const p = st.prefix;
+      const isLid = (queueKey === 'lid_post_retreat_waypoints');
+      return {
+        st,
+        p,
+        queueKey: isLid ? 'lid_post_retreat_waypoints' : 'post_retreat_waypoints',
+        qId: isLid ? `${p}-lpr` : `${p}-pr`,
+        listId: isLid ? `${p}-lid-post-retreat-list` : `${p}-post-retreat-list`,
+        countId: isLid ? `${p}-lid-post-retreat-count` : `${p}-post-retreat-count`,
+        editKey: isLid ? 'lidEditingIdx' : 'editingIdx',
+        backupKey: isLid ? 'lidEditingBackup' : 'editingBackup',
+        genKey: isLid ? 'lidPlaceGenIdx' : 'placeGenIdx',
+      };
+    }
+
+    function toggleRackPrGripFields(profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const m = _rackQueueMeta(profile, queueKey);
+      const g = document.getElementById(`${m.qId}-grip`)?.value;
+      const fBox = document.getElementById(`${m.qId}-force-box`);
+      const oBox = document.getElementById(`${m.qId}-open-box`);
       if (fBox) fBox.style.display = (g === 'close') ? 'block' : 'none';
       if (oBox) oBox.style.display = (g === 'open') ? 'block' : 'none';
     }
 
-    async function captureLiveArmPoseToRackPostRetreat(profile = 'rack') {
-      const p = _getRackState(profile).prefix;
+    async function captureLiveArmPoseToRackPostRetreat(profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const m = _rackQueueMeta(profile, queueKey);
       try {
         const res = await fetch('/api/teach/pose');
         const data = await res.json();
         const degs = data.joints_deg || [0, 0, 0, 0, 0, 0];
         for (let i = 0; i < 6; i++) {
-          const el = document.getElementById(`${p}-pr-j${i + 1}`);
+          const el = document.getElementById(`${m.qId}-j${i + 1}`);
           if (el) el.value = Number(degs[i]).toFixed(1);
         }
         showToast('Captured live arm joints into Post-Retreat form!');
@@ -7835,47 +8648,146 @@
       }
     }
 
-    function _getRackPrList(profile = 'rack') {
-      const st = _getRackState(profile);
-      if (!st.config) return [];
-      st.config.post_retreat_waypoints = st.config.post_retreat_waypoints || [];
-      return st.config.post_retreat_waypoints;
+    function _getRackPrList(profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const m = _rackQueueMeta(profile, queueKey);
+      if (!m.st.config) return [];
+      m.st.config[m.queueKey] = m.st.config[m.queueKey] || [];
+      return m.st.config[m.queueKey];
     }
 
-    function openEditRackPostRetreatWp(idx, evt, profile = 'rack') {
+    function openEditRackPostRetreatWp(idx, evt, profile = 'rack', queueKey = 'post_retreat_waypoints') {
       if (evt) evt.stopPropagation();
-      const st = _getRackState(profile);
-      if (Date.now() < _suppressWpClickUntil || st.editingIdx === idx) return;
-      const list = _getRackPrList(profile);
-      st.placeGenIdx = null;
-      st.editingIdx = idx;
-      st.editingBackup = JSON.parse(JSON.stringify(list[idx]));
-      renderRackPostRetreatList(profile);
+      const m = _rackQueueMeta(profile, queueKey);
+      if (Date.now() < _suppressWpClickUntil || m.st[m.editKey] === idx) return;
+      const list = _getRackPrList(profile, m.queueKey);
+      m.st[m.genKey] = null;
+      m.st[m.editKey] = idx;
+      m.st[m.backupKey] = JSON.parse(JSON.stringify(list[idx]));
+      renderRackPostRetreatList(profile, m.queueKey);
+      const wp = list[idx];
+      if (wp && !wp._fk && _isValidJointsWp(wp)) {
+        _fetchJointsFk(wp.joints).then(fk => {
+          wp._fk = fk;
+          const el = document.getElementById(`edit-${m.qId}-fk-preview`);
+          if (el) el.innerHTML = _formatFkSummaryHtml(fk);
+        }).catch(() => {});
+      }
     }
 
-    function toggleRackPlaceGen(idx, evt, profile = 'rack') {
+    function setRackPrNudgeStep(mm, evt, profile = 'rack', queueKey = 'post_retreat_waypoints') {
       if (evt) evt.stopPropagation();
-      const st = _getRackState(profile);
-      st.editingIdx = null;
-      st.editingBackup = null;
-      st.placeGenIdx = (st.placeGenIdx === idx) ? null : idx;
-      renderRackPostRetreatList(profile);
+      const m = _rackQueueMeta(profile, queueKey);
+      m.st.nudgeStepMm = Number(mm) || 2;
+      renderRackPostRetreatList(profile, m.queueKey);
     }
 
-    async function generateRackPlaceSequence(idx, evt, profile = 'rack') {
+    function toggleRackPrSyncNeighborXy(checked, evt, profile = 'rack', queueKey = 'post_retreat_waypoints') {
       if (evt) evt.stopPropagation();
-      const st = _getRackState(profile);
-      const p = st.prefix;
-      const list = _getRackPrList(profile);
+      _getRackState(profile).syncNeighborXy = Boolean(checked);
+    }
+
+    async function nudgeRackPostRetreatWp(idx, axis, sign, evt, profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      if (evt) evt.stopPropagation();
+      if (fixedNudgeInFlight) return;
+      const m = _rackQueueMeta(profile, queueKey);
+      const st = m.st;
+      const list = _getRackPrList(profile, m.queueKey);
+      const wp = list[idx];
+      if (!wp || !_isValidJointsWp(wp)) {
+        showToast('Record valid 6-DOF joints before nudging.');
+        return;
+      }
+      const stepMm = st.nudgeStepMm || 2;
+      const delta = (axis === 'yaw')
+        ? (sign * (1.0 * Math.PI / 180.0))
+        : (sign * (stepMm / 1000.0));
+
+      fixedNudgeInFlight = true;
+      try {
+        const targetIndices = [idx];
+        if (st.syncNeighborXy && (axis === 'x' || axis === 'y' || axis === 'yaw')) {
+          const baseFk = (wp._fk && wp._fk.cartesian) ? wp._fk : await _fetchJointsFk(wp.joints);
+          if (baseFk && baseFk.cartesian) {
+            wp._fk = baseFk;
+            const bx = Number(baseFk.cartesian.x);
+            const by = Number(baseFk.cartesian.y);
+            for (const dir of [-1, 1]) {
+              let k = idx + dir;
+              while (k >= 0 && k < list.length) {
+                const nwp = list[k];
+                if (!nwp || !_isValidJointsWp(nwp)) break;
+                const nFk = (nwp._fk && nwp._fk.cartesian) ? nwp._fk : await _fetchJointsFk(nwp.joints);
+                if (!nFk || !nFk.cartesian) break;
+                nwp._fk = nFk;
+                const dxy = Math.hypot(Number(nFk.cartesian.x) - bx, Number(nFk.cartesian.y) - by);
+                if (dxy > 0.015) break;
+                targetIndices.push(k);
+                k += dir;
+              }
+            }
+          }
+        }
+
+        const results = {};
+        for (const k of targetIndices) {
+          const data = await _requestNudgeSeededIk(list[k].joints, axis, delta);
+          if (!data.success) {
+            showToast(`WP #${k + 1}: ${data.error || 'Cartesian nudge rejected by safety/IK guard.'}`);
+            return;
+          }
+          results[k] = data;
+        }
+
+        for (const k of targetIndices) {
+          list[k].joints = results[k].joints;
+          list[k]._fk = results[k].fk;
+        }
+        st[m.backupKey] = JSON.parse(JSON.stringify(list[idx]));
+
+        const selfRes = results[idx];
+        for (let i = 0; i < 6; i++) {
+          const el = document.getElementById(`edit-${m.qId}-j${i + 1}`);
+          if (el && selfRes.joints_deg && selfRes.joints_deg[i] !== undefined) {
+            el.value = Number(selfRes.joints_deg[i]).toFixed(1);
+          }
+        }
+        const fkEl = document.getElementById(`edit-${m.qId}-fk-preview`);
+        if (fkEl) fkEl.innerHTML = _formatFkSummaryHtml(selfRes.fk);
+
+        await saveRackConfig(true, profile);
+        const label = axis === 'yaw' ? `Yaw ${sign > 0 ? '+' : '-'}1 deg` : `${axis.toUpperCase()} ${sign > 0 ? '+' : '-'}${stepMm} mm`;
+        const extra = targetIndices.length > 1 ? ` (+${targetIndices.length - 1} stacked WP synced)` : '';
+        showToast(`WP #${idx + 1} nudged (${label})${extra} & saved.`);
+      } catch (err) {
+        showToast('Nudge failed: ' + err);
+      } finally {
+        fixedNudgeInFlight = false;
+      }
+    }
+
+    function toggleRackPlaceGen(idx, evt, profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      if (evt) evt.stopPropagation();
+      const m = _rackQueueMeta(profile, queueKey);
+      m.st[m.editKey] = null;
+      m.st[m.backupKey] = null;
+      m.st[m.genKey] = (m.st[m.genKey] === idx) ? null : idx;
+      renderRackPostRetreatList(profile, m.queueKey);
+    }
+
+    async function generateRackPlaceSequence(idx, evt, profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      if (evt) evt.stopPropagation();
+      const m = _rackQueueMeta(profile, queueKey);
+      const st = m.st;
+      const list = _getRackPrList(profile, m.queueKey);
       const wp = list[idx];
       if (!wp || !_isValidJointsWp(wp)) {
         showToast('Invalid joints on selected waypoint.');
         return;
       }
-      const liftMm = parseFloat(document.getElementById(`gen-${p}-pr-lift-mm`)?.value ?? '25');
-      const insDur = parseFloat(document.getElementById(`gen-${p}-pr-dur`)?.value ?? '3.0');
-      const settleS = parseFloat(document.getElementById(`gen-${p}-pr-settle`)?.value ?? '0.4');
-      const openMm = parseFloat(document.getElementById(`gen-${p}-pr-open-mm`)?.value ?? '72');
+      const liftMm = parseFloat(document.getElementById(`gen-${m.qId}-lift-mm`)?.value ?? '25');
+      const insDur = parseFloat(document.getElementById(`gen-${m.qId}-dur`)?.value ?? '3.0');
+      const settleS = parseFloat(document.getElementById(`gen-${m.qId}-settle`)?.value ?? '0.4');
+      const openMm = parseFloat(document.getElementById(`gen-${m.qId}-open-mm`)?.value ?? '72');
       try {
         const res = await fetch(st.api, {
           method: 'POST',
@@ -7902,8 +8814,8 @@
           return clone;
         });
         list.splice(idx, 1, ...generated);
-        st.placeGenIdx = null;
-        renderRackPostRetreatList(profile);
+        st[m.genKey] = null;
+        renderRackPostRetreatList(profile, m.queueKey);
         await saveRackConfig(true, profile);
         showToast('Expanded 3-Step Place sequence & saved!');
       } catch (err) {
@@ -7911,51 +8823,57 @@
       }
     }
 
-    async function closeEditRackPostRetreatWp(evt, saveChanges = false, profile = 'rack') {
+    async function closeEditRackPostRetreatWp(evt, saveChanges = false, profile = 'rack', queueKey = 'post_retreat_waypoints') {
       if (evt) evt.stopPropagation();
-      const st = _getRackState(profile);
-      const idx = st.editingIdx;
-      const list = _getRackPrList(profile);
-      if (idx === null) return;
-      if (!saveChanges && st.editingBackup !== null) {
-        list[idx] = st.editingBackup;
+      const m = _rackQueueMeta(profile, queueKey);
+      const st = m.st;
+      const idx = st[m.editKey];
+      const list = _getRackPrList(profile, m.queueKey);
+      if (idx === null || idx === undefined) return;
+      if (!saveChanges && st[m.backupKey] !== null) {
+        list[idx] = st[m.backupKey];
       }
-      st.editingIdx = null;
-      st.editingBackup = null;
+      st[m.editKey] = null;
+      st[m.backupKey] = null;
       if (saveChanges) await saveRackConfig(true, profile);
-      renderRackPostRetreatList(profile);
+      renderRackPostRetreatList(profile, m.queueKey);
     }
 
-    function applyRackPostRetreatEdits(idx, profile = 'rack') {
-      const p = _getRackState(profile).prefix;
-      const wp = _getRackPrList(profile)[idx];
+    function applyRackPostRetreatEdits(idx, profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const m = _rackQueueMeta(profile, queueKey);
+      const wp = _getRackPrList(profile, m.queueKey)[idx];
       if (!wp) return;
       const oldJ = _isValidJointsWp(wp) ? wp.joints : [0, 0, 0, 0, 0, 0];
       wp.joints = [0, 1, 2, 3, 4, 5].map(i => {
-        const el = document.getElementById(`edit-${p}-pr-j${i + 1}`);
+        const el = document.getElementById(`edit-${m.qId}-j${i + 1}`);
         const d = el ? parseFloat(el.value) : NaN;
         return Number.isFinite(d) ? _degToRad(d) : oldJ[i];
       });
-      const elMotion = document.getElementById(`edit-${p}-pr-motion`);
+      _fetchJointsFk(wp.joints).then(fk => {
+        wp._fk = fk;
+        const fkEl = document.getElementById(`edit-${m.qId}-fk-preview`);
+        if (fkEl) fkEl.innerHTML = _formatFkSummaryHtml(fk);
+      }).catch(() => {});
+      const elMotion = document.getElementById(`edit-${m.qId}-motion`);
       if (elMotion) wp.motion_mode = (elMotion.value === 'cartesian') ? 'cartesian' : 'joint';
-      const elDur = document.getElementById(`edit-${p}-pr-dur`);
+      const elDur = document.getElementById(`edit-${m.qId}-dur`);
       if (elDur) wp.duration = Math.max(0.1, parseFloat(elDur.value) || 2.0);
-      const elSettle = document.getElementById(`edit-${p}-pr-settle`);
+      const elSettle = document.getElementById(`edit-${m.qId}-settle`);
       if (elSettle) wp.settle_s = Math.min(5.0, Math.max(0.0, Math.round((parseFloat(elSettle.value) || 0.0) * 100) / 100));
-      const elGrip = document.getElementById(`edit-${p}-pr-grip`);
-      const elFBox = document.getElementById(`edit-${p}-pr-force-box`);
-      const elOBox = document.getElementById(`edit-${p}-pr-open-box`);
+      const elGrip = document.getElementById(`edit-${m.qId}-grip`);
+      const elFBox = document.getElementById(`edit-${m.qId}-force-box`);
+      const elOBox = document.getElementById(`edit-${m.qId}-open-box`);
       if (elGrip) {
         const g = elGrip.value || null;
         wp.gripper = g;
         if (elFBox) elFBox.style.display = (g === 'close') ? 'flex' : 'none';
         if (elOBox) elOBox.style.display = (g === 'open') ? 'flex' : 'none';
         if (g === 'close') {
-          const rf = parseFloat(document.getElementById(`edit-${p}-pr-force`)?.value ?? '1.2');
+          const rf = parseFloat(document.getElementById(`edit-${m.qId}-force`)?.value ?? '1.2');
           wp.gripper_force = (Number.isFinite(rf) && rf > 0) ? Math.min(2.0, Math.max(0.05, Math.round(rf * 100) / 100)) : 1.2;
           wp.gripper_open_m = null;
         } else if (g === 'open') {
-          const ro = parseFloat(document.getElementById(`edit-${p}-pr-open-mm`)?.value ?? '80');
+          const ro = parseFloat(document.getElementById(`edit-${m.qId}-open-mm`)?.value ?? '80');
           wp.gripper_open_m = Number.isFinite(ro) ? Math.min(0.096, Math.max(0.0, Math.round(ro) / 1000.0)) : 0.080;
           wp.gripper_force = null;
         } else {
@@ -7965,16 +8883,16 @@
       }
     }
 
-    async function addRackPostRetreatWp(profile = 'rack') {
-      const p = _getRackState(profile).prefix;
-      const list = _getRackPrList(profile);
-      const jointsRad = [1, 2, 3, 4, 5, 6].map(i => _degToRad(parseFloat(document.getElementById(`${p}-pr-j${i}`)?.value ?? '0') || 0));
-      const motionMode = (document.getElementById(`${p}-pr-motion`)?.value === 'cartesian') ? 'cartesian' : 'joint';
-      const dur = Math.max(0.2, parseFloat(document.getElementById(`${p}-pr-dur`)?.value ?? '2.0') || 2.0);
-      const settleS = Math.min(5.0, Math.max(0.0, Math.round((parseFloat(document.getElementById(`${p}-pr-settle`)?.value ?? '0.0') || 0.0) * 100) / 100));
-      const grip = document.getElementById(`${p}-pr-grip`)?.value || null;
-      const forceVal = parseFloat(document.getElementById(`${p}-pr-force`)?.value ?? '0.4') || 0.4;
-      const openMmRaw = parseFloat(document.getElementById(`${p}-pr-open-mm`)?.value ?? '80');
+    async function addRackPostRetreatWp(profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const m = _rackQueueMeta(profile, queueKey);
+      const list = _getRackPrList(profile, m.queueKey);
+      const jointsRad = [1, 2, 3, 4, 5, 6].map(i => _degToRad(parseFloat(document.getElementById(`${m.qId}-j${i}`)?.value ?? '0') || 0));
+      const motionMode = (document.getElementById(`${m.qId}-motion`)?.value === 'cartesian') ? 'cartesian' : 'joint';
+      const dur = Math.max(0.2, parseFloat(document.getElementById(`${m.qId}-dur`)?.value ?? '2.0') || 2.0);
+      const settleS = Math.min(5.0, Math.max(0.0, Math.round((parseFloat(document.getElementById(`${m.qId}-settle`)?.value ?? '0.0') || 0.0) * 100) / 100));
+      const grip = document.getElementById(`${m.qId}-grip`)?.value || null;
+      const forceVal = parseFloat(document.getElementById(`${m.qId}-force`)?.value ?? '0.4') || 0.4;
+      const openMmRaw = parseFloat(document.getElementById(`${m.qId}-open-mm`)?.value ?? '80');
       list.push({
         joints: jointsRad,
         motion_mode: motionMode,
@@ -7985,46 +8903,46 @@
         gripper_open_m: (grip === 'open' && Number.isFinite(openMmRaw)) ? Math.min(0.096, Math.max(0.0, Math.round(openMmRaw) / 1000.0)) : null,
       });
       await saveRackConfig(true, profile);
-      renderRackPostRetreatList(profile);
+      renderRackPostRetreatList(profile, m.queueKey);
     }
 
-    async function removeRackPostRetreatWp(idx, evt, profile = 'rack') {
+    async function removeRackPostRetreatWp(idx, evt, profile = 'rack', queueKey = 'post_retreat_waypoints') {
       if (evt) evt.stopPropagation();
-      const st = _getRackState(profile);
-      _getRackPrList(profile).splice(idx, 1);
-      if (st.editingIdx === idx) { st.editingIdx = null; st.editingBackup = null; }
-      if (st.placeGenIdx === idx) { st.placeGenIdx = null; }
+      const m = _rackQueueMeta(profile, queueKey);
+      _getRackPrList(profile, m.queueKey).splice(idx, 1);
+      if (m.st[m.editKey] === idx) { m.st[m.editKey] = null; m.st[m.backupKey] = null; }
+      if (m.st[m.genKey] === idx) { m.st[m.genKey] = null; }
       await saveRackConfig(true, profile);
-      renderRackPostRetreatList(profile);
+      renderRackPostRetreatList(profile, m.queueKey);
     }
 
-    function startRackPostRetreatPointerDrag(event, idx, profile = 'rack') {
-      const st = _getRackState(profile);
-      if (st.editingIdx !== null) return;
-      _startListPointerDrag(event, `${st.prefix}-post-retreat-list`, idx, async (fromIdx, toIdx) => {
-        const list = _getRackPrList(profile);
+    function startRackPostRetreatPointerDrag(event, idx, profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const m = _rackQueueMeta(profile, queueKey);
+      if (m.st[m.editKey] !== null && m.st[m.editKey] !== undefined) return;
+      _startListPointerDrag(event, m.listId, idx, async (fromIdx, toIdx) => {
+        const list = _getRackPrList(profile, m.queueKey);
         const [moved] = list.splice(fromIdx, 1);
         list.splice(toIdx, 0, moved);
-        renderRackPostRetreatList(profile);
+        renderRackPostRetreatList(profile, m.queueKey);
         await saveRackConfig(true, profile);
       });
     }
 
-    function renderRackPostRetreatList(profile = 'rack') {
-      const st = _getRackState(profile);
-      const p = st.prefix;
-      const container = document.getElementById(`${p}-post-retreat-list`);
-      const countEl = document.getElementById(`${p}-post-retreat-count`);
+    function renderRackPostRetreatList(profile = 'rack', queueKey = 'post_retreat_waypoints') {
+      const m = _rackQueueMeta(profile, queueKey);
+      const st = m.st;
+      const container = document.getElementById(m.listId);
+      const countEl = document.getElementById(m.countId);
       if (!container) return;
-      const list = _getRackPrList(profile);
+      const list = _getRackPrList(profile, m.queueKey);
       if (countEl) countEl.innerText = `${list.length} waypoint${list.length === 1 ? '' : 's'}`;
       if (list.length === 0) {
-        container.innerHTML = `<div style="text-align:center; padding:18px; color:var(--text-faint); font-size:0.82rem;">No Post-Retreat transfer/place waypoints yet. Add below or export from Teach &amp; Record.</div>`;
+        container.innerHTML = `<div style="text-align:center; padding:18px; color:var(--text-faint); font-size:0.82rem;">No ${m.queueKey === 'lid_post_retreat_waypoints' ? 'Lid Post-Retreat' : 'Post-Retreat transfer/place'} waypoints yet. Add below or export from Teach &amp; Record.</div>`;
         return;
       }
       container.innerHTML = list.map((wp, idx) => {
-        const isEditing = st.editingIdx === idx;
-        const isPlaceGen = st.placeGenIdx === idx;
+        const isEditing = st[m.editKey] === idx;
+        const isPlaceGen = st[m.genKey] === idx;
         const jDegArr = (wp.joints || [0,0,0,0,0,0]).map(v => _radToDegStr(v, 1));
         const jDegText = jDegArr.map(s => `${s}&deg;`).join(', ');
         const dur = Number(wp.duration ?? 2.0).toFixed(1);
@@ -8055,21 +8973,21 @@
                 <strong style="font-size:0.8rem; color:#34d399;">Generate 3-Step Place around WP #${idx + 1} (Pre-Place +Z &rarr; Cartesian -Z Insert &rarr; Cartesian +Z Retract)</strong>
               </div>
               <div class="wp-edit-grid-4" style="display:grid; grid-template-columns: repeat(4, 1fr); gap:6px;">
-                <div class="wp-inline-field"><label class="wp-inline-label">Hover +Z (mm)</label><input type="number" step="1" min="5" max="120" class="wp-inline-input" id="gen-${p}-pr-lift-mm" value="25"></div>
-                <div class="wp-inline-field"><label class="wp-inline-label">Insert Dur (s)</label><input type="number" step="0.1" min="0.2" max="20" class="wp-inline-input" id="gen-${p}-pr-dur" value="3.0"></div>
-                <div class="wp-inline-field"><label class="wp-inline-label">Settle (s)</label><input type="number" step="0.1" min="0" max="5" class="wp-inline-input" id="gen-${p}-pr-settle" value="0.4"></div>
-                <div class="wp-inline-field"><label class="wp-inline-label">Open (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="gen-${p}-pr-open-mm" value="${defOpenMm}"></div>
+                <div class="wp-inline-field"><label class="wp-inline-label">Hover +Z (mm)</label><input type="number" step="1" min="5" max="120" class="wp-inline-input" id="gen-${m.qId}-lift-mm" value="25"></div>
+                <div class="wp-inline-field"><label class="wp-inline-label">Insert Dur (s)</label><input type="number" step="0.1" min="0.2" max="20" class="wp-inline-input" id="gen-${m.qId}-dur" value="3.0"></div>
+                <div class="wp-inline-field"><label class="wp-inline-label">Settle (s)</label><input type="number" step="0.1" min="0" max="5" class="wp-inline-input" id="gen-${m.qId}-settle" value="0.4"></div>
+                <div class="wp-inline-field"><label class="wp-inline-label">Open (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="gen-${m.qId}-open-mm" value="${defOpenMm}"></div>
               </div>
               <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:8px;">
-                <button type="button" class="btn-sm" onclick="toggleRackPlaceGen(${idx}, event, '${profile}')">Cancel</button>
-                <button type="button" class="btn-sm btn-primary" onclick="generateRackPlaceSequence(${idx}, event, '${profile}')">Expand 3-Step Place &amp; Auto-Save</button>
+                <button type="button" class="btn-sm" onclick="toggleRackPlaceGen(${idx}, event, '${profile}', '${m.queueKey}')">Cancel</button>
+                <button type="button" class="btn-sm btn-primary" onclick="generateRackPlaceSequence(${idx}, event, '${profile}', '${m.queueKey}')">Expand 3-Step Place &amp; Auto-Save</button>
               </div>
             </div>
           `;
         }
         if (!isEditing) {
           return `
-            <div class="wp-item-row" data-index="${idx}" onpointerdown="startRackPostRetreatPointerDrag(event, ${idx}, '${profile}')" onclick="openEditRackPostRetreatWp(${idx}, event, '${profile}')">
+            <div class="wp-item-row" data-index="${idx}" onpointerdown="startRackPostRetreatPointerDrag(event, ${idx}, '${profile}', '${m.queueKey}')" onclick="openEditRackPostRetreatWp(${idx}, event, '${profile}', '${m.queueKey}')">
               <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
                 <span class="wp-drag-handle" onclick="event.stopPropagation()">:::</span>
                 <div class="wp-item-desc" style="flex:1; min-width:0;">
@@ -8080,46 +8998,83 @@
                 </div>
               </div>
               <div style="display:flex; align-items:center; gap:4px;">
-                <button type="button" class="btn-sm" style="padding:2px 7px; font-size:0.72rem; background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.3);" onclick="toggleRackPlaceGen(${idx}, event, '${profile}')" title="Expand into Pre-Place +Z -> Cartesian -Z Insert -> Cartesian +Z Retract">3-Step Place</button>
-                <button class="queue-item-remove" onclick="removeRackPostRetreatWp(${idx}, event, '${profile}')" title="Remove">X</button>
+                <button type="button" class="btn-sm" style="padding:2px 7px; font-size:0.72rem; background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.3);" onclick="toggleRackPlaceGen(${idx}, event, '${profile}', '${m.queueKey}')" title="Expand into Pre-Place +Z -> Cartesian -Z Insert -> Cartesian +Z Retract">3-Step Place</button>
+                <button class="queue-item-remove" onclick="removeRackPostRetreatWp(${idx}, event, '${profile}', '${m.queueKey}')" title="Remove">X</button>
               </div>
             </div>
           `;
         }
+        const stepMm = st.nudgeStepMm || 2;
+        const stepBtnStyle = (mm) => stepMm === mm
+          ? 'background:rgba(56,189,248,0.22); color:#38bdf8; border:1px solid #38bdf8; font-weight:700;'
+          : 'background:var(--surface-inset); color:var(--text-muted); border:1px solid var(--card-border);';
+        const nudgeBtnStyle = 'background:var(--card-bg-elevated); color:var(--text); border:1px solid var(--card-border); padding:4px 7px; font-size:0.74rem; font-family:var(--font-mono);';
+        const fkHtml = _formatFkSummaryHtml(wp._fk);
         return `
           <div class="wp-item-row wp-item-editing" onclick="event.stopPropagation()">
+            <div id="edit-${m.qId}-fk-preview" style="width:100%; font-size:0.74rem; font-family:var(--font-mono); color:var(--text-muted); background:rgba(0,0,0,0.25); padding:6px 8px; border-radius:4px; border:1px solid rgba(255,255,255,0.06);">
+              ${fkHtml}
+            </div>
             <div class="wp-edit-grid-3">
-              <div class="wp-inline-field"><label class="wp-inline-label">J1 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j1" value="${jDegArr[0]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J2 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j2" value="${jDegArr[1]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J3 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j3" value="${jDegArr[2]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J4 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j4" value="${jDegArr[3]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J5 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j5" value="${jDegArr[4]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">J6 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${p}-pr-j6" value="${jDegArr[5]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J1 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${m.qId}-j1" value="${jDegArr[0]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J2 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${m.qId}-j2" value="${jDegArr[1]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J3 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${m.qId}-j3" value="${jDegArr[2]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J4 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${m.qId}-j4" value="${jDegArr[3]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J5 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${m.qId}-j5" value="${jDegArr[4]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">J6 (deg)</label><input type="number" step="0.5" class="wp-inline-input" id="edit-${m.qId}-j6" value="${jDegArr[5]}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+            </div>
+            <!-- Seeded Cartesian Nudge Pad (updates saved joints & optional stacked Pre-Place/Retract XY) -->
+            <div style="width:100%; background:var(--surface-inset); border:1px solid rgba(56,189,248,0.22); border-radius:6px; padding:8px; margin-top:4px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; flex-wrap:wrap; gap:6px;">
+                <span style="font-size:0.72rem; font-weight:700; color:#38bdf8; text-transform:uppercase; letter-spacing:0.4px;">Cartesian Nudge (Auto-Saves)</span>
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                  <label style="display:flex; align-items:center; gap:4px; font-size:0.70rem; color:var(--text-muted); cursor:pointer;" title="When nudging X, Y, or Yaw, also shift adjacent Pre-Place / Retract waypoints within 15 mm XY">
+                    <input type="checkbox" id="edit-${m.qId}-sync-xy" ${st.syncNeighborXy ? 'checked' : ''} onchange="toggleRackPrSyncNeighborXy(this.checked, event, '${profile}', '${m.queueKey}')">
+                    Sync neighbor Pre-Place/Retract XY
+                  </label>
+                  <div style="display:flex; gap:4px; align-items:center;">
+                    <span style="font-size:0.68rem; color:var(--text-faint);">Step:</span>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.70rem; ${stepBtnStyle(1)}" onclick="setRackPrNudgeStep(1, event, '${profile}', '${m.queueKey}')">1 mm</button>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.70rem; ${stepBtnStyle(2)}" onclick="setRackPrNudgeStep(2, event, '${profile}', '${m.queueKey}')">2 mm</button>
+                    <button type="button" class="btn-sm" style="padding:2px 6px; font-size:0.70rem; ${stepBtnStyle(5)}" onclick="setRackPrNudgeStep(5, event, '${profile}', '${m.queueKey}')">5 mm</button>
+                  </div>
+                </div>
+              </div>
+              <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:5px;">
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle}" onclick="nudgeRackPostRetreatWp(${idx}, 'x', -1, event, '${profile}', '${m.queueKey}')">-X ${stepMm}mm</button>
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle}" onclick="nudgeRackPostRetreatWp(${idx}, 'x', 1, event, '${profile}', '${m.queueKey}')">+X ${stepMm}mm</button>
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle}" onclick="nudgeRackPostRetreatWp(${idx}, 'y', -1, event, '${profile}', '${m.queueKey}')">-Y ${stepMm}mm</button>
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle}" onclick="nudgeRackPostRetreatWp(${idx}, 'y', 1, event, '${profile}', '${m.queueKey}')">+Y ${stepMm}mm</button>
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle} color:#fbbf24;" onclick="nudgeRackPostRetreatWp(${idx}, 'z', -1, event, '${profile}', '${m.queueKey}')">-Z ${stepMm}mm</button>
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle} color:#34d399;" onclick="nudgeRackPostRetreatWp(${idx}, 'z', 1, event, '${profile}', '${m.queueKey}')">+Z ${stepMm}mm</button>
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle}" onclick="nudgeRackPostRetreatWp(${idx}, 'yaw', -1, event, '${profile}', '${m.queueKey}')">Yaw -1&deg;</button>
+                <button type="button" class="btn-sm" style="${nudgeBtnStyle}" onclick="nudgeRackPostRetreatWp(${idx}, 'yaw', 1, event, '${profile}', '${m.queueKey}')">Yaw +1&deg;</button>
+              </div>
             </div>
             <div class="wp-edit-grid-3">
               <div class="wp-inline-field">
                 <label class="wp-inline-label">Motion Mode</label>
-                <select class="wp-inline-select" id="edit-${p}-pr-motion" onchange="applyRackPostRetreatEdits(${idx}, '${profile}')">
+                <select class="wp-inline-select" id="edit-${m.qId}-motion" onchange="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')">
                   <option value="joint" ${motionMode === 'joint' ? 'selected' : ''}>Joint Space</option>
                   <option value="cartesian" ${motionMode === 'cartesian' ? 'selected' : ''}>Cartesian (Straight)</option>
                 </select>
               </div>
-              <div class="wp-inline-field"><label class="wp-inline-label">Duration (s)</label><input type="number" step="0.1" min="0.2" class="wp-inline-input" id="edit-${p}-pr-dur" value="${wp.duration ?? 2.0}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
-              <div class="wp-inline-field"><label class="wp-inline-label">Settle (s)</label><input type="number" step="0.1" min="0" max="5" class="wp-inline-input" id="edit-${p}-pr-settle" value="${settleS}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Duration (s)</label><input type="number" step="0.1" min="0.2" class="wp-inline-input" id="edit-${m.qId}-dur" value="${wp.duration ?? 2.0}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+              <div class="wp-inline-field"><label class="wp-inline-label">Settle (s)</label><input type="number" step="0.1" min="0" max="5" class="wp-inline-input" id="edit-${m.qId}-settle" value="${settleS}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
               <div class="wp-inline-field">
                 <label class="wp-inline-label">Gripper</label>
-                <select class="wp-inline-select" id="edit-${p}-pr-grip" onchange="applyRackPostRetreatEdits(${idx}, '${profile}')">
+                <select class="wp-inline-select" id="edit-${m.qId}-grip" onchange="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')">
                   <option value="" ${!wp.gripper ? 'selected' : ''}>None</option>
                   <option value="open" ${wp.gripper === 'open' ? 'selected' : ''}>Open</option>
                   <option value="close" ${wp.gripper === 'close' ? 'selected' : ''}>Close</option>
                 </select>
               </div>
-              <div class="wp-inline-field" id="edit-${p}-pr-force-box" style="display:${wp.gripper === 'close' ? 'flex' : 'none'};"><label class="wp-inline-label">Force (Nm)</label><input type="number" step="0.05" min="0.05" max="2.0" class="wp-inline-input" id="edit-${p}-pr-force" value="${wp.gripper_force ?? 1.2}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
-              <div class="wp-inline-field" id="edit-${p}-pr-open-box" style="display:${wp.gripper === 'open' ? 'flex' : 'none'};"><label class="wp-inline-label">Open (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="edit-${p}-pr-open-mm" value="${(wp.gripper_open_m !== undefined && wp.gripper_open_m !== null) ? Math.round(Number(wp.gripper_open_m) * 1000) : 80}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}')"></div>
+              <div class="wp-inline-field" id="edit-${m.qId}-force-box" style="display:${wp.gripper === 'close' ? 'flex' : 'none'};"><label class="wp-inline-label">Force (Nm)</label><input type="number" step="0.05" min="0.05" max="2.0" class="wp-inline-input" id="edit-${m.qId}-force" value="${wp.gripper_force ?? 1.2}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
+              <div class="wp-inline-field" id="edit-${m.qId}-open-box" style="display:${wp.gripper === 'open' ? 'flex' : 'none'};"><label class="wp-inline-label">Open (mm)</label><input type="number" step="1" min="0" max="96" class="wp-inline-input" id="edit-${m.qId}-open-mm" value="${(wp.gripper_open_m !== undefined && wp.gripper_open_m !== null) ? Math.round(Number(wp.gripper_open_m) * 1000) : 80}" oninput="applyRackPostRetreatEdits(${idx}, '${profile}', '${m.queueKey}')"></div>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:6px;">
-              <button type="button" class="btn-sm" onclick="closeEditRackPostRetreatWp(event, false, '${profile}')">Cancel</button>
-              <button type="button" class="btn-sm btn-primary" onclick="closeEditRackPostRetreatWp(event, true, '${profile}')">Save</button>
+              <button type="button" class="btn-sm" onclick="closeEditRackPostRetreatWp(event, false, '${profile}', '${m.queueKey}')">Cancel</button>
+              <button type="button" class="btn-sm btn-primary" onclick="closeEditRackPostRetreatWp(event, true, '${profile}', '${m.queueKey}')">Save</button>
             </div>
           </div>
         `;
@@ -8209,6 +9164,10 @@
     });
 
     try {
+      const savedWpSubtab = sessionStorage.getItem('active_waypoints_subtab');
+      if (savedWpSubtab && ['approach', 'retreat', 'drop-slots'].includes(savedWpSubtab)) {
+        currentWaypointsSubtab = savedWpSubtab;
+      }
       const savedSubtab = sessionStorage.getItem('active_settings_subtab');
       if (savedSubtab && ['camera-calib', 'handeye-calib', 'config'].includes(savedSubtab)) {
         currentSettingsSubtab = savedSubtab;
