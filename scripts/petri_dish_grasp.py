@@ -100,10 +100,10 @@ READY_GRASP_RPY: dict[str, float] = {
 }
 
 # 3. Gripper Configuration
-#    - GRIPPER_READY_OPEN_M: Pre-open jaw width in meters (max stroke is 0.09m = 9cm).
+#    - GRIPPER_READY_OPEN_M: Pre-open jaw width in meters (max stroke is 0.096m = 9.6cm).
 #      Set wide enough to clear the Petri dish lid diameter (e.g. 0.085m for standard 60-80mm dishes).
 #    - Clamping Force: Automatically loaded from config/default.yaml (robot.gripper.<type>.default_force).
-GRIPPER_READY_OPEN_M: float = 0.09
+GRIPPER_READY_OPEN_M: float = 0.096
 
 # 4. Optional Intermediate Approach Waypoints (between Ready Pose and Object)
 #    Ready Pose is already Waypoint 0.

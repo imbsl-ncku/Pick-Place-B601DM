@@ -27,6 +27,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import select
 import sys
 import time
@@ -53,9 +54,11 @@ ensure_rebot_sdk_in_syspath()
 try:
     from reBotArm_control_py.actuator import RebotArm
     from reBotArm_control_py.controllers import RebotArmEndPose
+    from reBotArm_control_py.kinematics import joint_to_pose
 except ImportError:
     RebotArm = None  # type: ignore
     RebotArmEndPose = None  # type: ignore
+    joint_to_pose = None  # type: ignore
 from utils.camera_utils import (
     compose_cam_to_base_transform,
     hand_eye_compensation_matrix,
@@ -68,7 +71,7 @@ from utils.transforms import (
     pose6d_to_mat4,
     rotation_matrix_to_euler_zyx,
 )
-from utils.yolo_utils import load_yolo
+from utils.yolo_utils import DetectorMemoryError, load_yolo, warmup_yolo
 
 
 # ==============================================================================
@@ -97,7 +100,7 @@ FIXED_GRASP_RPY: dict[str, float] = {
     "yaw": 0.0,
 }
 
-# 3. Gripper Width Configuration (in meters, max hardware stroke is 0.09m)
+# 3. Gripper Width Configuration (in meters, max hardware stroke is 0.096m)
 #    - GRIPPER_READY_OPEN_M: How wide the gripper opens at the Ready Pose (e.g. 0.045 = 4.5cm).
 #    - GRIPPER_CLOSE_OFFSET_M: Subtracted from YOLO jaw_width_m when closing (matching main.py).
 #    - GRIPPER_FIXED_CLOSE_M: Set to a float (e.g. 0.015) to close to a fixed width,
@@ -119,7 +122,7 @@ ENABLE_PREGRASP: bool = True
 PREGRASP_OFFSET_BASE: dict[str, float] = {
     "dx": 0.00,   # meters in base X (e.g. -5cm back before approaching)
     "dy": 0.00,    # meters in base Y
-    "dz": 0.03,    # meters in base Z (e.g. +5cm above object)
+    "dz": 0.1,    # meters in base Z (e.g. +5cm above object)
     "duration": 5.0,
 }
 
@@ -155,12 +158,11 @@ RETREAT_WAYPOINTS: list[dict[str, Any]] = [
     # WP 1: Lift straight up +10cm in Z from wherever the object was grasped
     {"dx": 0.00, "dy": 0.00, "dz": 0.10, "duration": 2.0},
 
-    {"x": 0.4, "y": -0.05, "z": 0.25, "duration": 2.0},
 
-    {"x": 0.4, "y": -0.1, "z": 0.2, "roll": 0.75, "pitch": 0.0, "yaw": -0.4, "duration": 3.0},
-    pause("Hold pose until SPACE to continue retreat sequence..."),
+    {"x": 0.35, "y": 0.30, "z": 0.18, "roll": -0.8, "pitch": 0.0, "yaw": 1.2, "duration": 3.0},
+    #pause("Hold pose until SPACE to continue retreat sequence..."),
 
-    {"x": 0.4, "y": -0.05, "z": 0.25, "roll": 0.7, "pitch": 0.0, "yaw": -0.3, "duration": 2.0},
+    #{"x": 0.4, "y": -0.05, "z": 0.25, "roll": 0.7, "pitch": 0.0, "yaw": -0.3, "duration": 2.0},
 
     # WP 3: Lower to placement height and release the object
     #{"x": 0.25, "y": -0.15, "z": 0.15, "duration": 1.5, "gripper": "open"},
@@ -168,6 +170,40 @@ RETREAT_WAYPOINTS: list[dict[str, Any]] = [
     # WP 4: Lift back up to clear the placed object before returning to Ready Pose
     #{"x": 0.25, "y": -0.15, "z": 0.25, "duration": 2.0},
 ]
+
+# ==============================================================================
+# WAYPOINTS CONFIGURATION (ADAPTS FROM config/waypoints.yaml WITH SAFE FALLBACKS)
+# ==============================================================================
+WAYPOINTS_CONFIG_FILE = PROJECT_ROOT / "config" / "waypoints.yaml"
+if WAYPOINTS_CONFIG_FILE.exists():
+    try:
+        import yaml
+        with open(WAYPOINTS_CONFIG_FILE, "r", encoding="utf-8") as _w_f:
+            _loaded_cfg = yaml.safe_load(_w_f) or {}
+        _loaded_wps = _loaded_cfg.get("waypoints", {})
+        if "approach" in _loaded_wps and isinstance(_loaded_wps["approach"], list):
+            APPROACH_WAYPOINTS = _loaded_wps["approach"]
+        if "retreat" in _loaded_wps and isinstance(_loaded_wps["retreat"], list):
+            RETREAT_WAYPOINTS = _loaded_wps["retreat"]
+        _loaded_params = _loaded_cfg.get("motion_parameters", {})
+        if "fixed_grasp_rpy" in _loaded_params and isinstance(_loaded_params["fixed_grasp_rpy"], dict):
+            FIXED_GRASP_RPY = _loaded_params["fixed_grasp_rpy"]
+        if "pregrasp" in _loaded_params and isinstance(_loaded_params["pregrasp"], dict):
+            _pg = _loaded_params["pregrasp"]
+            ENABLE_PREGRASP = _pg.get("enabled", ENABLE_PREGRASP)
+            for _k in ("dx", "dy", "dz", "duration"):
+                if _k in _pg:
+                    PREGRASP_OFFSET_BASE[_k] = float(_pg[_k])
+        if "grasp" in _loaded_params and isinstance(_loaded_params["grasp"], dict):
+            _g = _loaded_params["grasp"]
+            GRASP_MOVE_DURATION = float(_g.get("move_duration", GRASP_MOVE_DURATION))
+            GRIPPER_READY_OPEN_M = float(_g.get("ready_open_m", GRIPPER_READY_OPEN_M))
+            GRIPPER_CLOSE_OFFSET_M = float(_g.get("close_offset_m", GRIPPER_CLOSE_OFFSET_M))
+            if "fixed_close_m" in _g and _g["fixed_close_m"] is not None:
+                GRIPPER_FIXED_CLOSE_M = float(_g["fixed_close_m"])
+        print(f"[Config] Loaded active waypoints from {WAYPOINTS_CONFIG_FILE.name}: {len(APPROACH_WAYPOINTS)} approach, {len(RETREAT_WAYPOINTS)} retreat.")
+    except Exception as _e:
+        print(f"[Config] Warning: Failed to load {WAYPOINTS_CONFIG_FILE.name} ({_e}). Using hardcoded waypoints.")
 
 # ==============================================================================
 
@@ -252,7 +288,19 @@ def _resolve_waypoint_pose(
     grasp_xyz: tuple[float, float, float],
     default_rpy: dict[str, float],
 ) -> tuple[float, float, float, float, float, float, float]:
-    """Resolve a waypoint dict (relative dx/dy/dz or absolute x/y/z) to (x, y, z, r, p, y, duration)."""
+    """Resolve a waypoint dict (relative dx/dy/dz, absolute x/y/z, or joint angles) to (x, y, z, r, p, y, duration)."""
+    duration = float(wp.get("duration", 2.0))
+
+    if "joints" in wp and wp["joints"] is not None:
+        q_joints = np.asarray(wp["joints"], dtype=np.float64)
+        if joint_to_pose is not None:
+            try:
+                pos, rpy = joint_to_pose(q_joints)
+                return float(pos[0]), float(pos[1]), float(pos[2]), float(rpy[0]), float(rpy[1]), float(rpy[2]), duration
+            except Exception as e:
+                print(f"[Waypoint] Warning: Failed to compute FK for joint waypoint ({e}). Falling back to Cartesian fields.")
+        return float(wp.get("x", 0.35)), float(wp.get("y", 0.0)), float(wp.get("z", 0.28)), float(default_rpy.get("roll", 0.0)), float(default_rpy.get("pitch", 0.0)), float(default_rpy.get("yaw", 0.0)), duration
+
     xg, yg, zg = grasp_xyz
     if any(k in wp for k in ("dx", "dy", "dz")):
         x = xg + float(wp.get("dx", 0.0))
@@ -263,28 +311,44 @@ def _resolve_waypoint_pose(
         y = float(wp.get("y", yg))
         z = float(wp.get("z", zg))
 
-    roll = float(wp.get("roll", default_rpy["roll"]))
-    pitch = float(wp.get("pitch", default_rpy["pitch"]))
-    yaw = float(wp.get("yaw", default_rpy["yaw"]))
-    duration = float(wp.get("duration", 2.0))
+    roll = float(wp.get("roll", default_rpy.get("roll", 0.0)))
+    pitch = float(wp.get("pitch", default_rpy.get("pitch", 0.0)))
+    yaw = float(wp.get("yaw", default_rpy.get("yaw", 0.0)))
     return x, y, z, roll, pitch, yaw, duration
 
 
-def _handle_waypoint_gripper(grasp_driver: GraspDriver, gripper_cmd: Any) -> None:
+def _handle_waypoint_gripper(
+    grasp_driver: GraspDriver,
+    gripper_cmd: Any,
+    gripper_force: Optional[float] = None,
+    gripper_open_m: Optional[float] = None,
+) -> None:
     if gripper_cmd is None:
         return
     if isinstance(gripper_cmd, (int, float)):
-        dist = float(gripper_cmd)
+        dist = float(np.clip(float(gripper_cmd), 0.0, 0.096))
         print(f"  [Gripper] Move to {dist * 100:.1f}cm")
         grasp_driver.open_gripper(distance_m=dist)
     elif isinstance(gripper_cmd, str):
         cmd = gripper_cmd.strip().lower()
         if cmd == "open":
-            print(f"  [Gripper] Open to {GRIPPER_READY_OPEN_M * 100:.1f}cm")
-            grasp_driver.open_gripper(distance_m=GRIPPER_READY_OPEN_M)
+            open_width = GRIPPER_READY_OPEN_M
+            if gripper_open_m is not None and str(gripper_open_m).strip() != "":
+                try:
+                    val = float(gripper_open_m)
+                    if math.isfinite(val):
+                        open_width = round(float(np.clip(val, 0.0, 0.096)), 4)
+                except (TypeError, ValueError):
+                    pass
+            print(f"  [Gripper] Open to {open_width * 100:.1f}cm")
+            grasp_driver.open_gripper(distance_m=open_width)
         elif cmd == "close":
-            print("  [Gripper] Close to 0.0cm")
-            grasp_driver.open_gripper(distance_m=0.0)
+            if gripper_force is not None and float(gripper_force) > 0.0:
+                print(f"  [Gripper] Close with force={float(gripper_force):.2f} Nm")
+                grasp_driver.grasp(force=float(gripper_force))
+            else:
+                print("  [Gripper] Close (force-controlled)")
+                grasp_driver.grasp()
 
 
 def _is_pure_pause(wp: Any) -> bool:
@@ -406,6 +470,7 @@ def _compute_fixed_orientation_grasp(
     position_cam: np.ndarray,
     T_cam2base: np.ndarray,
     insertion_depth_m: float = 0.0,
+    grasp_z_offset_m: float = -0.02,
 ) -> tuple[tuple[float, float, float, float, float, float], tuple[float, float, float, float, float, float]]:
     """Transform YOLO 3D camera position to Base Frame and pair with FIXED_GRASP_RPY."""
     p_cam_h = np.array([position_cam[0], position_cam[1], position_cam[2], 1.0], dtype=np.float64)
@@ -413,7 +478,7 @@ def _compute_fixed_orientation_grasp(
 
     xg = float(p_base[0]) + float(insertion_depth_m)
     yg = float(p_base[1])
-    zg = float(p_base[2]) #- 0.01
+    zg = float(p_base[2]) + float(grasp_z_offset_m)
 
     rxg = float(FIXED_GRASP_RPY["roll"])
     ryg = float(FIXED_GRASP_RPY["pitch"])
@@ -489,7 +554,12 @@ def _execute_fixed_path_grasp(
             print(f"[Approach] Approach WP #{i+1} IK failed")
             return False
         _wait_motion(controller, wdur)
-        _handle_waypoint_gripper(grasp_driver, wp_item.get("gripper"))
+        _handle_waypoint_gripper(
+            grasp_driver,
+            wp_item.get("gripper"),
+            gripper_force=wp_item.get("gripper_force") if isinstance(wp_item, dict) else None,
+            gripper_open_m=wp_item.get("gripper_open_m") if isinstance(wp_item, dict) else None,
+        )
 
         if isinstance(wp_item, dict) and wp_item.get("pause"):
             prompt = wp_item.get("prompt") or f"Holding pose steady at Approach WP #{i+1}."
@@ -542,7 +612,12 @@ def _execute_fixed_path_grasp(
             print(f"  [Retreat] Warning: IK failed at Retreat WP #{i+1}, stopping retreat early")
             break
         _wait_motion(controller, wdur)
-        _handle_waypoint_gripper(grasp_driver, wp_item.get("gripper"))
+        _handle_waypoint_gripper(
+            grasp_driver,
+            wp_item.get("gripper"),
+            gripper_force=wp_item.get("gripper_force") if isinstance(wp_item, dict) else None,
+            gripper_open_m=wp_item.get("gripper_open_m") if isinstance(wp_item, dict) else None,
+        )
 
         if isinstance(wp_item, dict) and wp_item.get("pause"):
             prompt = wp_item.get("prompt") or f"Holding pose steady at Retreat WP #{i+1}."
@@ -601,6 +676,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fixed-orientation grasp with customizable retreat waypoints")
     parser.add_argument("--config", default="config/default.yaml")
     parser.add_argument("--dry-run", action="store_true", help="estimate only; do not move the arm")
+    parser.add_argument('--device', default=None, help='Override YOLO device, e.g. 0 or cpu')
     return parser.parse_args()
 
 
@@ -659,12 +735,25 @@ def main() -> int:
 
         model_name = yolo_cfg.get("model_name", "yoloe-26s-seg.pt")
         insertion_depth_m = float(grasp_cfg.get("insertion_depth_m", 0.0))
+        grasp_z_offset_m = float(grasp_cfg.get("grasp_z_offset_m", -0.02))
         depth_quantile = float(grasp_cfg.get("depth_quantile", 0.75))
         table_z_m = float(grasp_cfg.get("table_z_m", 0.0))
         infer_every = max(1, int(gp_cfg.get("infer_every_live", 2)))
 
         print(f"=== Load YOLO: {model_name} ===")
-        model, yolo_opts = load_yolo(cfg, project_root=PROJECT_ROOT)
+        model, yolo_opts = load_yolo(cfg, project_root=PROJECT_ROOT, device_override=args.device)
+
+        # Check full-resolution inference before enabling motors or moving to
+        # ready; Jetson CUDA allocation errors must not occur first after motion.
+        warmup_frame, _ = cam.get_frame()
+        if warmup_frame is None:
+            raise RuntimeError("Detector startup check failed: no camera frame; robot was not started")
+        try:
+            warmup_yolo(model, warmup_frame, yolo_opts)
+        except DetectorMemoryError as exc:
+            print(f'[Detector] {exc}')
+            return 1
+        del warmup_frame
 
         print("=== Init robot ===")
         selected = selected_arm_config(robot_cfg.get("repo_root"))
@@ -676,7 +765,11 @@ def main() -> int:
             gripper_config=robot_cfg.get("gripper"),
             repo_root=robot_cfg.get("repo_root"),
         )
-        grasp_driver.start()
+        try:
+            grasp_driver.start()
+        except RuntimeError as exc:
+            print(f"[Robot] {exc}")
+            return 1
         robot_ready = True
         print(f"[Robot] mode: {selected.controller_mode}")
 
@@ -849,6 +942,7 @@ def main() -> int:
                     best.position,
                     T_cam2base,
                     insertion_depth_m,
+                    grasp_z_offset_m,
                 )
                 _execute_fixed_path_grasp(
                     controller,
@@ -863,7 +957,7 @@ def main() -> int:
                 )
 
     finally:
-        print("\n[Exit] Release gripper and home")
+        print("\n[Exit] " + ("Release gripper and home" if robot_ready else "Close connections"))
         try:
             if robot_ready and grasp_driver is not None and controller is not None and getattr(controller, "_running", False):
                 grasp_driver.release_gripper()

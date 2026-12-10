@@ -32,7 +32,7 @@ _CAMERAWS_ROOT = Path(__file__).resolve().parents[2]
 _REBOT_REPO_NAME = "reBotArm_control_py"
 _DEFAULT_REBOT_REPO = _CAMERAWS_ROOT / "sdk" / _REBOT_REPO_NAME
 
-GRIPPER_MAX_DISTANCE_M = 0.09
+GRIPPER_MAX_DISTANCE_M = 0.096
 
 
 @dataclass(frozen=True)
@@ -105,6 +105,175 @@ def selected_arm_config(repo_root: Optional[str] = None) -> SelectedArmConfig:
     raise ValueError(f"Cannot infer arm type from hardware config: {hw_path}")
 
 
+def resolve_dm_serial_channel(arm: Any) -> str:
+    """Find the serial bridge using register reads only; never enable motors.
+
+    USB enumeration can put a different device at the configured ttyACM index.
+    Require replies from every configured motor before accepting an adapter.
+    """
+    channel = arm._channel
+    joints = arm._all_joints
+    if not channel.startswith("/dev/tty") or not all(j.vendor == "damiao" for j in joints):
+        return channel
+    from motorbridge import Controller
+
+    candidates = [channel]
+    for pattern in ("ttyACM*", "ttyUSB*"):
+        for port in sorted(Path("/dev").glob(pattern)):
+            if str(port) not in candidates:
+                candidates.append(str(port))
+    failures = []
+    for port in candidates:
+        ctrl = None
+        motors = []
+        try:
+            print(f"[Robot] Checking Damiao register replies on {port} (no motion)")
+            ctrl = Controller.from_dm_serial(port, 921600)
+            for joint in joints:
+                motor = ctrl.add_damiao_motor(joint.motor_id, joint.feedback_id, joint.model)
+                motors.append(motor)
+                # Register 10 is the control mode. Read it without changing it.
+                try:
+                    mode = motor.get_register_u32(10, 300)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"{joint.name}: CAN ID=0x{joint.motor_id:02X}, "
+                        f"feedback ID=0x{joint.feedback_id:02X}: {exc}"
+                    ) from exc
+                print(f"[Robot] {joint.name}: CAN ID=0x{joint.motor_id:02X}, "
+                      f"feedback ID=0x{joint.feedback_id:02X}, mode={mode}: replied")
+            print(f"[Robot] Verified {len(joints)} motors on {port}")
+            arm._channel = port
+            return port
+        except Exception as exc:
+            failures.append(f"{port}: {exc}")
+        finally:
+            if ctrl is not None:
+                # Native motor handles retain shared ownership of the controller.
+                # Freeing only the controller wrapper can leave the serial FD
+                # (and its exclusive lock) alive when the SDK reopens the port.
+                try:
+                    ctrl.close_bus()
+                finally:
+                    try:
+                        for motor in motors:
+                            motor.close()
+                    finally:
+                        ctrl.close()
+    raise RuntimeError(
+        "No Damiao serial bridge replied for all configured motors. "
+        "No motors were enabled. " + "; ".join(failures)
+        + ". Check motor power, CAN wiring, adapter protocol and motor IDs."
+    )
+
+
+_RLOCK_TYPE = type(threading.RLock())
+
+
+def _wrap_callable_with_lock(fn: Any, lock: Any) -> Any:
+    def _locked(*args: Any, **kwargs: Any) -> Any:
+        with lock:
+            return fn(*args, **kwargs)
+
+    setattr(_locked, "_rebotarm_locked", True)
+    return _locked
+
+
+def ensure_arm_bus_lock(arm: Any) -> None:
+    """Serialize all serial/CAN I/O on a RebotArm instance using a per-controller RLock.
+
+    Matches the ROS2 ``HardwareManager._patch_arm_bus_lock`` pattern so UI/telemetry
+    reads and the 500 Hz control loop never interleave raw ``/dev/ttyACM*`` frames.
+    """
+    if arm is None:
+        return
+    ctrl_map = getattr(arm, "_ctrl_map", None)
+    if isinstance(ctrl_map, dict):
+        for ctrl in ctrl_map.values():
+            if type(getattr(ctrl, "_bus_lock", None)) is not _RLOCK_TYPE:
+                try:
+                    ctrl._bus_lock = threading.RLock()
+                except Exception:
+                    continue
+            if getattr(ctrl, "_bus_lock_patched", False) is True:
+                continue
+            lock = ctrl._bus_lock
+            for attr in ("poll_feedback_once", "enable_all", "disable_all"):
+                fn = getattr(ctrl, attr, None)
+                if callable(fn) and getattr(fn, "_rebotarm_locked", False) is not True:
+                    setattr(ctrl, attr, _wrap_callable_with_lock(fn, lock))
+            ctrl._bus_lock_patched = True
+
+    if getattr(arm, "_bus_lock_patched", False) is True:
+        return
+    all_joints = getattr(arm, "_all_joints", None)
+    motor_map = getattr(arm, "_motor_map", None)
+    if isinstance(all_joints, list) and isinstance(motor_map, dict) and isinstance(ctrl_map, dict):
+        motor_attrs = (
+            "send_pos_vel",
+            "send_mit",
+            "send_vel",
+            "request_feedback",
+            "ensure_mode",
+            "write_register_f32",
+            "set_zero_position",
+            "enable",
+            "disable",
+        )
+        for jc in all_joints:
+            jname = getattr(jc, "name", None)
+            vendor = getattr(jc, "vendor", None)
+            mot = motor_map.get(jname)
+            ctrl = ctrl_map.get(vendor)
+            lock = getattr(ctrl, "_bus_lock", None) if ctrl is not None else None
+            if mot is None or type(lock) is not _RLOCK_TYPE:
+                continue
+            for attr in motor_attrs:
+                fn = getattr(mot, attr, None)
+                if callable(fn) and getattr(fn, "_rebotarm_locked", False) is not True:
+                    setattr(mot, attr, _wrap_callable_with_lock(fn, lock))
+        arm._bus_lock_patched = True
+
+
+def read_arm_state_cached(arm: Any, num_joints: int = 6) -> Optional[np.ndarray]:
+    """Read cached arm joint positions without issuing conflicting bus requests.
+
+    ``JointGroup.get_positions(request_feedback=False)`` in the SDK ignores its
+    flag and transmits CAN requests; this helper reads cached motor feedback
+    directly when the 500 Hz control loop is actively polling the bus.
+    """
+    if arm is None:
+        return None
+    arm_group = getattr(arm, "arm", None)
+    jcfgs = getattr(arm_group, "_jcfgs", None)
+    mm = getattr(arm_group, "_mm", None)
+    if isinstance(jcfgs, list) and isinstance(mm, dict) and jcfgs:
+        vals: list[float] = []
+        for jc in jcfgs[:num_joints]:
+            mot = mm.get(getattr(jc, "name", ""))
+            st = mot.get_state() if mot is not None else None
+            if st is None or not np.isfinite(st.pos):
+                return None
+            vals.append(float(st.pos))
+        if len(vals) == num_joints:
+            return np.asarray(vals, dtype=np.float64)
+
+    if hasattr(arm, "get_state"):
+        try:
+            q_raw = arm.get_state(request_feedback=False)[0]
+            q = np.asarray(q_raw[:num_joints], dtype=np.float64)
+            if q.shape == (num_joints,) and np.all(np.isfinite(q)):
+                return q
+        except TypeError:
+            q_raw = arm.get_state()[0]
+            q = np.asarray(q_raw[:num_joints], dtype=np.float64)
+            if q.shape == (num_joints,) and np.all(np.isfinite(q)):
+                return q
+        except Exception:
+            return None
+    return None
+
+
 class GraspDriver:
     MAX_DISTANCE_M = GRIPPER_MAX_DISTANCE_M
     _STATE_IDLE = "idle"
@@ -142,7 +311,7 @@ class GraspDriver:
 
         selected = selected_arm_config(repo_root)
         defaults = {
-            "dm": {"angle_open": 5.0, "counterclockwise": True, "tau_max": 1.5, "close_torque": 1.0, "default_force": 0.30, "kd_close": 0.5},
+            "dm": {"angle_open": 5.4, "counterclockwise": True, "tau_max": 1.5, "close_torque": 1.0, "default_force": 0.30, "kd_close": 0.5},
             "rs": {"angle_open": 5.0, "counterclockwise": False, "tau_max": 1.5, "close_torque": 1.0, "default_force": 0.30, "kd_close": 0.5},
         }[selected.arm_type]
         gcfg = {**defaults, **((gripper_config or {}).get(selected.arm_type) or {})}
@@ -171,6 +340,11 @@ class GraspDriver:
         self._start_pos = 0.0
         self._contact_pos = 0.0
         self._hold_torque = self._default_force
+        self._auto_idle = False
+        self._pos_arrived_at: Optional[float] = None
+        self._pos_idle_deadline: Optional[float] = None
+        self._manual_arrive_tol = 0.035
+        self._manual_settle_hold_s = 0.15
         self._position_reached = True
         self._grasp_result: Optional[bool] = None
         self._last_gripper_state: Optional[tuple[float, float, float]] = None
@@ -181,24 +355,90 @@ class GraspDriver:
             return
 
         self._controller._has_gripper = False
-        self._arm.connect()
-        self._gripper_motor = self._gripper_group._mm[self._gripper_name]
-        if self._arm_group:
+        resolve_dm_serial_channel(self._arm)
+        try:
+            self._arm.connect()
+            ensure_arm_bus_lock(self._arm)
+            self._gripper_motor = self._gripper_group._mm[self._gripper_name]
             if self._controller._arm_control_mode == "mit":
-                self._arm_group.mode_mit(
-                    kp=self._arm_group._mit_kp,
-                    kd=self._arm_group._mit_kd,
+                self._set_startup_mode(
+                    "arm MIT", self._arm_group.mode_mit,
+                    kp=self._arm_group._mit_kp, kd=self._arm_group._mit_kd,
                 )
             else:
-                self._arm_group.mode_pos_vel()
-            self._arm_group.enable()
+                self._set_startup_mode("arm position/velocity", self._arm_group.mode_pos_vel)
+            self._set_startup_mode("gripper MIT", self._gripper_group.mode_mit)
 
-        self._gripper_group.mode_mit()
-        self._gripper_group.enable()
-        self._prime_arm_target()
-        self._prime_gripper_state()
-        self._arm.start_control_loop(self._loop_cb)
-        self._controller._running = True
+            # Do not enable either group unless both mode changes succeeded.
+            self._arm_group.enable()
+            self._gripper_group.enable()
+            self._wait_startup_feedback()
+            self._prime_arm_target()
+            self._prime_gripper_state()
+            self._arm.start_control_loop(self._loop_cb)
+            self._controller._running = True
+        except BaseException:
+            # Also covers interruption and failures after enabling. Never call
+            # controller.end(): its homing trajectory needs a valid startup.
+            self._controller._running = False
+            self._gripper_motor = None
+            # The SDK clears its maps without closing native motor handles.
+            # Keep references so a failed startup cannot leave the USB port
+            # locked, including failures partway through connect().
+            motors = list(self._arm._motor_map.values())
+            controllers = list(self._arm._ctrl_map.values())
+            try:
+                self._arm.disconnect()
+            except Exception as cleanup_error:
+                print(f"[Robot] Startup cleanup failed: {cleanup_error}")
+            finally:
+                for handle in motors + controllers:
+                    try:
+                        handle.close()
+                    except Exception as cleanup_error:
+                        print(f"[Robot] Handle cleanup failed: {cleanup_error}")
+                self._arm._motor_map.clear()
+                self._arm._ctrl_map.clear()
+                self._arm._connected = False
+            raise
+
+    def _set_startup_mode(self, name: str, set_mode: Any, **kwargs: Any) -> None:
+        # SDK mode methods return False on a wait-ACK timeout. Retry only the
+        # idempotent mode setup on this verified bridge, before enabling motors.
+        for attempt in range(3):
+            if set_mode(**kwargs):
+                return
+            if attempt < 2:
+                print(f"[Robot] {name} mode not acknowledged; retry {attempt + 1}/2")
+                time.sleep(0.1)
+        raise self._startup_error(f"{name} control mode was not acknowledged after 3 attempts")
+
+    def _startup_error(self, reason: str) -> RuntimeError:
+        return RuntimeError(
+            f"Robot initialization failed: {reason}. No trajectory was started. "
+            f"Hardware config: {self._arm.hardware_yaml}. "
+            "Check motor power, USB/CAN connection, configured channel, motor/feedback IDs, "
+            "and that no other process is using the adapter."
+        )
+
+    def _wait_startup_feedback(self, timeout: float = 2.0) -> None:
+        # SDK get_state() substitutes zeros for missing motors; those zeros must
+        # never become the starting point of a Cartesian trajectory.
+        deadline = time.monotonic() + timeout
+        missing = []
+        while True:
+            missing = []
+            for group in (self._arm_group, self._gripper_group):
+                group._request_feedback()
+                for jc in group._jcfgs:
+                    state = group._mm[jc.name].get_state()
+                    if state is None or not np.all(np.isfinite([state.pos, state.vel, state.torq])):
+                        missing.append(jc.name)
+            if not missing:
+                return
+            if time.monotonic() >= deadline:
+                raise self._startup_error("missing or invalid feedback: " + ", ".join(missing))
+            time.sleep(0.02)
 
     def _loop_cb(self, r: Any, dt: float) -> None:
         self._controller._loop_cb(r, dt)
@@ -270,12 +510,57 @@ class GraspDriver:
             raise RuntimeError("Gripper feedback is not ready")
         return state
 
-    def _set_position_target(self, target: float) -> None:
+    def distance_to_angle(self, distance_m: float) -> float:
+        """Convert linear jaw width (meters, 0..MAX_DISTANCE_M) into motor shaft angle (rad)."""
+        d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
+        raw_target = (d / self.MAX_DISTANCE_M) * self._angle_open
+        return float(np.clip(raw_target, self._open_lo, self._open_hi))
+
+    def angle_to_distance(self, pos_rad: float) -> float:
+        """Convert motor shaft angle (rad) into linear jaw opening distance (meters)."""
+        if abs(self._angle_open) < 1e-6:
+            return 0.0
+        return float(np.clip((float(pos_rad) / self._angle_open) * self.MAX_DISTANCE_M, 0.0, self.MAX_DISTANCE_M))
+
+    def get_gripper_distance_m(self) -> float:
+        """Return the current jaw opening distance in meters from cached motor feedback."""
+        pos_rad, _, _ = self.get_gripper_state()
+        return self.angle_to_distance(pos_rad)
+
+    def _set_position_target(
+        self,
+        target: float,
+        auto_idle: bool = False,
+        settle_timeout_s: float = 2.0,
+    ) -> None:
+        now = time.monotonic()
         with self._state_lock:
             self._target_pos = float(target)
             self._state = self._STATE_POSITION
+            self._auto_idle = bool(auto_idle)
+            self._pos_arrived_at = None
+            self._pos_idle_deadline = (now + float(settle_timeout_s)) if auto_idle else None
             self._position_reached = False
             self._grasp_result = None
+
+    def set_gripper_distance_nonblocking(
+        self,
+        distance_m: float,
+        auto_idle: bool = True,
+        settle_timeout_s: float = 2.0,
+    ) -> float:
+        """Queue a non-blocking jaw opening target for interactive slider control.
+
+        Updates the 500 Hz MIT target immediately so continuous slider dragging stays
+        responsive in both Station mode and Teach Mode (Gravity Compensation), and
+        relaxes back to _STATE_IDLE once settled when ``auto_idle=True``.
+        """
+        if not getattr(self._controller, "_running", False) and self._gripper_motor is None:
+            raise RuntimeError("GraspDriver gripper is not initialized; enable robot or Teach Mode first")
+        d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
+        target = self.distance_to_angle(d)
+        self._set_position_target(target, auto_idle=auto_idle, settle_timeout_s=settle_timeout_s)
+        return d
 
     def _wait_until(self, predicate, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -296,6 +581,7 @@ class GraspDriver:
     def gripper_tick(self, dt: float = 0.0) -> None:
         del dt
         pos_vel_torq = self._read_gripper_state_cached()
+        now = time.monotonic()
         with self._state_lock:
             state = self._state
             target = self._target_pos
@@ -303,7 +589,20 @@ class GraspDriver:
 
             if state == self._STATE_POSITION:
                 command = (target, 0.0, self._kp_move, self._kd_move, 0.0)
-                if pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._arrive_tol:
+                if self._auto_idle:
+                    if pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._manual_arrive_tol:
+                        self._position_reached = True
+                        if self._pos_arrived_at is None:
+                            self._pos_arrived_at = now
+                        elif (now - self._pos_arrived_at) >= self._manual_settle_hold_s:
+                            self._state = self._STATE_IDLE
+                            self._auto_idle = False
+                    else:
+                        self._pos_arrived_at = None
+                        if self._pos_idle_deadline is not None and now >= self._pos_idle_deadline:
+                            self._state = self._STATE_IDLE
+                            self._auto_idle = False
+                elif pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._arrive_tol:
                     self._position_reached = True
 
             elif state == self._STATE_CLOSING:
@@ -334,9 +633,7 @@ class GraspDriver:
 
     def open_gripper(self, distance_m: float = GRIPPER_MAX_DISTANCE_M, timeout: float = 3.0) -> None:
         self._ensure_running()
-        d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
-        raw_target = (d / self.MAX_DISTANCE_M) * self._angle_open
-        target = float(np.clip(raw_target, self._open_lo, self._open_hi))
+        target = self.distance_to_angle(distance_m)
 
         self._set_position_target(target)
         self._wait_until(self._position_done, timeout)

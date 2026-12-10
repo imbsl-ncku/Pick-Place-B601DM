@@ -1,36 +1,46 @@
 camera:
   type: webcam
-  id: 4           #/8
+  id: 7
   serial: null
   color_width: 1280
   color_height: 720
   fps: 30
-  intrinsics_file: "config/calibration/webcam/intrinsics_test_Oct21.npz"
-
+  fourcc: MJPG
+  buffer_size: 2
+  autofocus: false
+  focus: 0
+  intrinsics_file: config/calibration/webcam/intrinsics_Nov08_Focus_0.npz
 calibration:
-  hand_eye_file: "hand_eye.npz"
+  hand_eye_file: hand_eye_test_manually_focus0_nov08.npz
   aruco:
-    marker_length_m: 0.093
-    dict_id: 0
+    marker_length_m: 0.1
+    dict_id: 20
     target_marker_id: 0
   hand_eye_method: TSAI
+  auto:
+    translation_radius_m: 0.01
+    rotation_deg: 15.0
+    target_samples: 25
+    max_attempts: 60
   hand_eye_compensation_m:
-    x: -0.01    #0.01
-    y: 0.01
-    z: 0.00
+    x: 0.01
+    y: 0.005
+    z: 0
 detection:
-  conf_threshold: 0.50
+  conf_threshold: 0.5
   iou_threshold: 0.45
-
 robot:
   repo_root: null
   gripper:
+    ready_open_m: 0.035
+    close_offset_m: 0.01
+    fixed_close_m: 0.07
     dm:
-      angle_open: 4.0
+      angle_open: 5.4
       counterclockwise: true
       tau_max: 1.5
       close_torque: 1.0
-      default_force: 0.30
+      default_force: 0.7
     rs:
       angle_open: 5.0
       counterclockwise: false
@@ -38,34 +48,115 @@ robot:
       close_torque: 0.5
       default_force: 0.05
   ready_pose:
-    x: 0.3
-    y: 0.0
-    z: 0.3
+    x: 0.25
+    y: 0
+    z: 0.33
     roll: 0.0
     pitch: 0.7
     duration: 3.0
-
+  gravity_compensation:
+    enabled_velocity_lock: true
+    dynamics_profile: b601_dm_cad
+    payload_mass_kg: 0.05
+    payload_com_m:
+    - -0.04
+    - 0.0
+    - 0.04
+    tau_scale:
+    - 1.0
+    - 2.15
+    - 2.15
+    - 2.0
+    - 1.15
+    - 1.0
+    tau_limits_nm:
+    - 15.0
+    - 15.0
+    - 15.0
+    - 3.5
+    - 3.5
+    - 3.5
+    hold_kp:
+    - 60.0
+    - 60.0
+    - 60.0
+    - 18.0
+    - 18.0
+    - 18.0
+    hold_kd:
+    - 4.0
+    - 4.0
+    - 4.0
+    - 2.0
+    - 2.0
+    - 2.0
+    lock_kp:
+    - 25.0
+    - 50.0
+    - 50.0
+    - 20.0
+    - 12.0
+    - 12.0
+    lock_kd:
+    - 3.5
+    - 4.5
+    - 4.5
+    - 1.2
+    - 1.0
+    - 1.0
+    follow_kp:
+    - 5.0
+    - 15.0
+    - 15.0
+    - 8.0
+    - 2.0
+    - 2.0
+    follow_kd:
+    - 3.0
+    - 4.0
+    - 4.0
+    - 1.5
+    - 1.2
+    - 1.2
+    ki:
+    - 2.0
+    - 3.5
+    - 4.5
+    - 2.0
+    - 1.0
+    - 1.0
+    integral_limit_nm: 1.0
+    transition_duration_s: 0.5
+    mode_blend_duration_s: 0.4
+    vel_filter_tau_s: 0.03
+    linear_release_thresh_mps: 0.05
+    angular_release_thresh_rps: 0.08
+    joint_release_thresh_rps: 0.3
+    linear_lock_thresh_mps: 0.015
+    angular_lock_thresh_rps: 0.05
+    joint_lock_thresh_rps: 0.12
+    lock_settle_duration_s: 0.25
+    soft_limit_margin_rad: 0.05
 yolo:
-  model_name: "best_with_green_rack.pt"
-  device: "0" #Original cpu
+  model_name: best_with_green_rack.pt
+  device: '0'
   use_world: true
   custom_classes:
-    - "yellow screwdriver"
-    - "blue cap with transparent centrifuge tube inside a container"
-  #  - "glasses"
-  #  - "bottle"
-    - "blue cube"
-    - "a thin transparent plastic ring on a dark surface"
+  - yellow screwdriver
+  - blue cap with transparent centrifuge tube inside a container
+  - blue cube
+  - a thin transparent plastic ring on a dark surface
 grasp_pipeline:
   infer_every_live: 1
   grasp:
-    table_z_m: 0.15             #0.16 for falcon tube, always +0.05 as the base is 5cm higher than the table
+    table_z_m: 0.18
     depth_quantile: 0.5
-    pregrasp_offset_m: 0.150
-    insertion_depth_m: 0.00
-    min_base_z_m: 0.00
+    pregrasp_offset_m: 0.15
+    insertion_depth_m: -0.07
+    grasp_z_offset_m: 0
+    min_base_z_m: 0.0
 graspnet:
-  checkpoint: "checkpoint-rs.tar"
+  checkpoint: checkpoint-rs.tar
   num_point: 20000
   collision_thresh: 0.01
   min_depth: 0.05

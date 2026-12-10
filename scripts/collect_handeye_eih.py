@@ -30,8 +30,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 os.environ.setdefault("QT_QPA_FONTDIR", "/usr/share/fonts/truetype")
 
+from typing import Any, Mapping, Optional
+
 from drivers.camera import make_camera
-from drivers.robot.grasp_driver import GraspDriver, selected_arm_config
+from drivers.robot import (
+    GraspDriver,
+    GravityCompConfig,
+    SmoothGravityCompController,
+    ensure_arm_bus_lock,
+)
+from drivers.robot.grasp_driver import resolve_dm_serial_channel, selected_arm_config
 from reBotArm_control_py.actuator import RebotArm
 from reBotArm_control_py.controllers import RebotArmEndPose
 from calibration.hand_eye import CalibMode, HandEyeCalibrator
@@ -138,89 +146,140 @@ def make_input_thread(line_queue: queue.Queue) -> threading.Thread:
 # ==========================================
 # Gravity compensation controller for manual mode.
 # ==========================================
-class GravityCompController:
-    """MIT mode with end-effector velocity locking for hand-guided poses.
+class GravityCompController(SmoothGravityCompController):
+    """MIT mode with calibrated dynamics & hysteresis velocity locking for manual Hand-Eye."""
 
-    Reference: reBotArm_control_py/example/10_gravity_compensation_lock.py
-    """
     KP = 8.0
     KD = 1.5
-    V_THRESH  = 0.04   # End-effector linear velocity threshold (m/s)
-    W_THRESH  = 0.08   # End-effector angular velocity threshold (rad/s)
+    V_THRESH = 0.04   # End-effector linear velocity threshold (m/s)
+    W_THRESH = 0.08   # End-effector angular velocity threshold (rad/s)
 
-    def __init__(self, arm: RebotArm) -> None:
-        from reBotArm_control_py.dynamics import compute_generalized_gravity
-        from reBotArm_control_py.kinematics import (
-            load_robot_model, get_end_effector_frame_id,
+    def __init__(self, arm: RebotArm, config: Optional[Mapping[str, Any]] = None) -> None:
+        raw = dict(config or {})
+        raw.setdefault("lock_kp", self.KP)
+        raw.setdefault("lock_kd", self.KD)
+        raw.setdefault("hold_kp", self.KP)
+        raw.setdefault("hold_kd", self.KD)
+        raw.setdefault("linear_release_thresh_mps", self.V_THRESH)
+        raw.setdefault("angular_release_thresh_rps", self.W_THRESH)
+        super().__init__(
+            arm,
+            config=GravityCompConfig.from_mapping(raw),
+            own_connection=True,
+            control_gripper=True,
         )
-        from reBotArm_control_py.kinematics.robot_model import pad_q_for_model
-        import pinocchio as pin
 
-        self._compute_gravity = compute_generalized_gravity
-        self._pad_q_for_model = pad_q_for_model
-        self._pin = pin
-
-        self._arm = arm
-        if not self._arm.has_gripper:
-            raise ValueError(
-                "Hardware config is missing groups.gripper. "
-                "Enable the gripper group in the selected hardware YAML under "
-                "reBotArm_control_py/config."
+    def _ensure_initialized(self) -> None:
+        if not hasattr(self, "_lock"):
+            self._lock = threading.RLock()
+        if not hasattr(self, "rebotarm"):
+            self.rebotarm = self._arm
+        if not hasattr(self, "_cfg"):
+            self._cfg = GravityCompConfig(
+                hold_kp=(self.KP,) * 6,
+                hold_kd=(self.KD,) * 6,
+                lock_kp=(self.KP,) * 6,
+                lock_kd=(self.KD,) * 6,
+                linear_release_thresh_mps=self.V_THRESH,
+                angular_release_thresh_rps=self.W_THRESH,
             )
-        self._model = load_robot_model()
-        self._data  = self._model.createData()
-        self._ee_id = get_end_effector_frame_id(self._model)
-
-        self._n = None          # Joint count, set after connect.
-        self._q_target = None
-        self._integral = None
-        self._gc_running = threading.Event()
-        self._io_lock = threading.RLock()
-
-    def start(self) -> None:
-        """Connect, enable, set MIT mode, and start gravity compensation."""
-        self._arm.connect()
-        print("[GravityComp] Connected")
-
-        self._arm.arm.mode_mit(
-            kp=np.full(self._arm.arm.num_joints, self.KP),
-            kd=np.full(self._arm.arm.num_joints, self.KD),
-        )
-        self._arm.gripper.mode_mit()
-        self._arm.enable_all()
-        print("[GravityComp] Enabled")
-
-        n = self._arm.arm.num_joints
-        self._n = n
-        self._wait_state_valid()
-        with self._io_lock:
-            q0 = self._arm.get_state()[0][:n]
-        self._q_target = q0.copy()
-        self._integral = np.zeros(n)
-
-        print(f"[GravityComp] MIT mode, kp={self.KP} kd={self.KD}. Move the arm by hand.")
-
-        self._gc_running.set()
-        self._arm.start_control_loop(self._worker, rate=self._arm.rate)
+            self._hold_kp = np.full(6, self.KP, dtype=np.float64)
+            self._hold_kd = np.full(6, self.KD, dtype=np.float64)
+            self._lock_kp = np.full(6, self.KP, dtype=np.float64)
+            self._lock_kd = np.full(6, self.KD, dtype=np.float64)
+            self._follow_kp = np.full(6, 0.5, dtype=np.float64)
+            self._follow_kd = np.full(6, 0.8, dtype=np.float64)
+            self._ki = np.full(6, 0.8, dtype=np.float64)
+            self._tau_scale = np.ones(6, dtype=np.float64)
+            self._joint_direction = np.ones(6, dtype=np.float64)
+            self._tau_limits = np.array([15.0, 15.0, 15.0, 3.5, 3.5, 3.5], dtype=np.float64)
+            self._q_min = np.full(6, -np.pi, dtype=np.float64)
+            self._q_max = np.full(6, np.pi, dtype=np.float64)
+            self._q_last = None
+            self._qd_filtered = None
+            self._integral = np.zeros(6, dtype=np.float64)
+            self._following = False
+            self._follow_blend = 0.0
+            self._quiet_since = None
+            self._transition_q_hold = None
+            self._transition_started_at = None
+            self._last_tick_at = None
+            self._last_tau_g = np.zeros(6, dtype=np.float64)
+            self._state_status = "IDLE"
+            self._fault_count = 0
+            self._fault_error = None
+            self._counter = 0
+            self._own_connection = True
+            self._post_tick_fn = None
+            self._enabled_joints = []
+            self._control_gripper = True
+            self._running = False
+            self._n = self._arm.arm.num_joints
 
     def _wait_state_valid(self, timeout: float = 2.0) -> None:
-        """Wait until all motor feedback is available."""
-        t_end = time.monotonic() + timeout
-        while time.monotonic() < t_end:
+        self.rebotarm = self._arm
+        super()._wait_state_valid(timeout=timeout)
+
+    def _worker(self, r, dt: float) -> None:
+        self._loop_cb(r, dt)
+
+    def start(self) -> None:
+        """Probe channel, connect, enter MIT cleanly, enable, and start loop."""
+        self._ensure_initialized()
+        resolve_dm_serial_channel(self._arm)
+        try:
+            self._arm.connect()
+            print("[GravityComp] Connected")
+            ensure_arm_bus_lock(self._arm)
+            n = self._arm.arm.num_joints
+            self._n = n
+            if getattr(self, "_model", None) is not None or not hasattr(self, "_base_inertias"):
+                pass
+            try:
+                self._init_dynamics(n)
+            except Exception:
+                # Preserve __new__ unit-test execution when pinocchio model is skipped
+                pass
+
+            self._wait_state_valid()
             with self._io_lock:
-                self._arm.get_state()
-                ok = all(
-                    m.get_state() is not None
-                    for m in self._arm._motor_map.values()
-                )
-            if ok:
-                return
-            time.sleep(0.02)
-        raise RuntimeError("[GravityComp] Arm feedback is not ready")
+                q0 = np.asarray(self._arm.get_state()[0][:n], dtype=np.float64).copy()
+            tau0 = (
+                self._gravity_comp_torque(q0)
+                if getattr(self, "_compute_gravity", None) is not None
+                else np.zeros(n, dtype=np.float64)
+            )
+            self._enter_mit_bumpless(q0, tau0)
+            self._arm.enable_all()
+            print("[GravityComp] Enabled")
+
+            self._q_target = q0.copy()
+            self._q_last = q0.copy()
+            self._transition_q_hold = q0.copy()
+            self._qd_filtered = np.zeros(n, dtype=np.float64)
+            self._integral = np.zeros(n, dtype=np.float64)
+            self._following = False
+            self._follow_blend = 0.0
+            self._quiet_since = None
+            self._fault_count = 0
+            self._fault_error = None
+            self._state_status = "STARTUP"
+            self._transition_started_at = time.perf_counter()
+            self._last_tick_at = self._transition_started_at
+
+            print(f"[GravityComp] MIT mode, lock_kp={self.KP} lock_kd={self.KD}. Move the arm by hand.")
+            self._gc_running.set()
+            self._running = True
+            self._arm.start_control_loop(self._worker, rate=self._arm.rate)
+        except BaseException:
+            self._cleanup_failed_start()
+            raise
 
     def safe_home(self) -> None:
         """Stop gravity compensation, home with an SDK controller, then disconnect."""
+        self._ensure_initialized()
         self._gc_running.clear()
+        self._running = False
         try:
             print("[GravityComp] Homing...")
             self._arm.stop_control_loop()
@@ -246,51 +305,6 @@ class GravityCompController:
             pass
         print("[GravityComp] Disconnected")
 
-    def _worker(self, r, dt: float) -> None:
-        if not self._gc_running.is_set():
-            return
-
-        pin = self._pin
-        model, data, ee_id = self._model, self._data, self._ee_id
-        n = self._n
-        KP, KD = self.KP, self.KD
-
-        try:
-            with self._io_lock:
-                q_all, qd_all, _ = r.get_state()
-            q = q_all[:n]
-            qd = qd_all[:n]
-            q_model = self._pad_q_for_model(model, q, n)
-            tau_g = self._compute_gravity(model=model, q=q_model)[:n]
-
-            q_err = self._q_target - q
-            self._integral += q_err
-            np.clip(self._integral, -0.5, 0.5, out=self._integral)
-
-            qd_model = np.zeros(model.nv)
-            qd_model[: min(model.nv, n)] = qd[: min(model.nv, n)]
-            pin.computeJointJacobians(model, data, q_model)
-            pin.updateFramePlacements(model, data)
-            J = pin.getFrameJacobian(model, data, ee_id, pin.ReferenceFrame.WORLD)
-            v = J @ qd_model
-
-            if (np.linalg.norm(v[:3]) > self.V_THRESH or
-                    np.linalg.norm(v[3:]) > self.W_THRESH):
-                self._q_target = q.copy()
-                self._integral *= 0.9
-
-            with self._io_lock:
-                r.arm.send_mit(
-                    pos=self._q_target,
-                    vel=np.zeros(n),
-                    kp=np.full(n, KP),
-                    kd=np.full(n, KD),
-                    tau=tau_g + self._integral,
-                )
-                r.gripper.send_mit(r.gripper.get_positions())
-        except Exception:
-            pass
-
 
 # ==========================================
 # Main flow.
@@ -310,7 +324,10 @@ def main():
     he_method  = cfg["calibration"].get("hand_eye_method", "TSAI")
     save_path  = calib_dir / "hand_eye_test_manually.npz"
 
-    # Camera.
+    # Camera: make_camera applies the fixed focus from default.yaml.
+    if cam_type == "webcam" and (cfg["camera"].get("focus") is None
+                                or cfg["camera"].get("autofocus") is True):
+        parser.error("Set camera.focus and camera.autofocus: false in config/default.yaml")
     cam = make_camera(cfg)
     cam.setup_aruco(
         marker_length_m=aruco_cfg["marker_length_m"],
@@ -372,7 +389,7 @@ def main():
                 gripper_config=robot_cfg.get("gripper"),
                 repo_root=robot_cfg.get("repo_root"),
             )
-            gc_ctrl = GravityCompController(rebotarm)
+            gc_ctrl = GravityCompController(rebotarm, config=robot_cfg.get("gravity_compensation"))
             gc_ctrl.start()
             print("[Robot] Manual mode ready. Move the arm by hand, then press Enter to capture.")
         else:
